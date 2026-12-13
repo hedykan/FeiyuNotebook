@@ -5,6 +5,7 @@
 #include <SPI.h>
 #include <WiFi.h>
 #include <esp_heap_caps.h>
+#include <esp_debug_helpers.h>
 #include <esp_system.h>
 #include <esp_wifi.h>
 #include <driver/i2s_std.h>
@@ -26,12 +27,17 @@ static os::Mutex consoleM;   // lines from different tasks never interleave
 static bool radioOn_ = false;
 static void micSetup();   // below, with the microphone
 
+namespace {
+void onAllocFail(size_t size, uint32_t caps, const char *);   // below, with its slots (D66)
+}
+
 void begin() {
     Serial.begin(115200);
     char line[64];
     snprintf(line, sizeof line, "BOOT feiyu %s reset=%d", FY_VERSION, (int)esp_reset_reason());
     writeLine(line);
     enableLoopWDT();   // the front task's watchdog (D39): a front loop stuck for 5 s reboots, reset=task_wdt
+    heap_caps_register_failed_alloc_callback(onAllocFail);   // every failed allocation logged (D66)
     auto cfg = M5.config();
     M5Cardputer.begin(cfg, true);
     micSetup();   // before anything else takes memory: its DMA buffers and task stay (docs/11)
@@ -186,7 +192,7 @@ bool keyHeld(uint8_t code, char ch) {
     case K_DOWN: return kb.isKeyPressed('.');
     case K_LEFT: return kb.isKeyPressed(',');
     case K_RIGHT: return kb.isKeyPressed('/');
-    case K_CHAR: return ch && kb.isKeyPressed(ch);
+    case K_CHAR: return ch == ' ' ? kb.keysState().space : ch && kb.isKeyPressed(ch);
     default: return false;
     }
 }
@@ -247,6 +253,161 @@ void writeLine(const char *s) {
 int freeHeap() { return (int)ESP.getFreeHeap(); }
 int heapLargest() { return (int)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT); }
 int heapMinFree() { return (int)ESP.getMinFreeHeap(); }
+
+namespace {
+// the failure hook (D66): runs in whatever task asked, maybe a driver's, maybe holding its locks, so
+// it only fills a slot under a spinlock; the front task tells it (app watchHeap)
+constexpr int AF_SLOTS = 4;
+AllocFail afSlot[AF_SLOTS];
+int afHead = 0, afCount = 0;
+uint32_t afLost = 0;
+portMUX_TYPE afMux = portMUX_INITIALIZER_UNLOCKED;
+
+uint32_t stackPc(uint32_t pc) {   // a return address as the windowed ABI keeps it, made a code address
+    if (pc & 0x80000000) pc = (pc & 0x3fffffff) | 0x40000000;
+    return pc - 3;
+}
+
+void onAllocFail(size_t size, uint32_t caps, const char *) {
+    AllocFail f{};
+    f.ms = millis(), f.size = (uint32_t)size, f.caps = caps;
+    f.free = (int)heap_caps_get_free_size(MALLOC_CAP_8BIT);
+    f.largest = (int)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+    const char *t = xPortInIsrContext() ? "isr" : pcTaskGetName(nullptr);
+    snprintf(f.task, sizeof f.task, "%s", t ? t : "?");
+    esp_backtrace_frame_t fr{};
+    esp_backtrace_get_start(&fr.pc, &fr.sp, &fr.next_pc);
+    // the first frame is the allocator's failure report (heap_caps_alloc_failed): skipped; then
+    // heap_caps_malloc (and malloc, when asked through it) and who asked
+    for (int i = -1; i < 6; ++i) {
+        if (i >= 0) f.pc[i] = stackPc(fr.pc);
+        if (!fr.next_pc || !esp_backtrace_get_next_frame(&fr)) break;
+    }
+    portENTER_CRITICAL_SAFE(&afMux);
+    if (afCount == AF_SLOTS) ++afLost;
+    else afSlot[(afHead + afCount++) % AF_SLOTS] = f;
+    portEXIT_CRITICAL_SAFE(&afMux);
+}
+}  // namespace
+
+bool allocFailTake(AllocFail &f, uint32_t &lost) {
+    portENTER_CRITICAL(&afMux);
+    bool any = afCount > 0;
+    if (any) f = afSlot[afHead], afHead = (afHead + 1) % AF_SLOTS, --afCount;
+    lost = afLost, afLost = 0;
+    portEXIT_CRITICAL(&afMux);
+    return any;
+}
+
+#if CONFIG_HEAP_TASK_TRACKING
+}  // namespace fy::hal
+#include <esp_heap_task_info.h>
+namespace fy::hal {
+namespace {
+// all static: the watch itself takes nothing from the heap it measures
+constexpr int HW_TASKS = 32;
+struct HwTask {
+    TaskHandle_t t;
+    char name[16];
+    uint32_t now, peak, atMin, blocksAtMin;
+};
+HwTask hw[HW_TASKS];
+int hwN = 0;
+uint32_t hwMinFree = UINT32_MAX, hwMinAt = 0, hwSamples = 0, hwTotalAtMin = 0;
+volatile bool hwOn = false;
+heap_task_totals_t hwTot[HW_TASKS];
+size_t hwTotN = 0;
+TaskStatus_t hwLive[HW_TASKS];
+StaticTask_t hwTcb;
+StackType_t hwStack[4096];
+StaticSemaphore_t hwLockMem;
+SemaphoreHandle_t hwLock = nullptr;
+TaskHandle_t hwTask = nullptr;
+
+HwTask *hwSlot(TaskHandle_t t, UBaseType_t nLive) {
+    for (int i = 0; i < hwN; i++)
+        if (hw[i].t == t) return &hw[i];
+    if (hwN == HW_TASKS) return nullptr;
+    HwTask &s = hw[hwN++];
+    memset(&s, 0, sizeof s);
+    s.t = t;
+    const char *nm = t ? "(gone)" : "(no task)";   // a deleted task's handle is not read
+    for (UBaseType_t i = 0; i < nLive; i++)
+        if (hwLive[i].xHandle == t) nm = hwLive[i].pcTaskName;
+    strlcpy(s.name, nm, sizeof s.name);
+    return &s;
+}
+
+void hwSample() {
+    UBaseType_t nLive = uxTaskGetSystemState(hwLive, HW_TASKS, nullptr);
+    heap_task_info_params_t p = {};
+    p.caps[0] = MALLOC_CAP_INTERNAL, p.mask[0] = MALLOC_CAP_INTERNAL;
+    p.totals = hwTot, p.num_totals = &hwTotN, p.max_totals = HW_TASKS;
+    hwTotN = 0;
+    heap_caps_get_per_task_info(&p);
+    uint32_t fr = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    xSemaphoreTake(hwLock, portMAX_DELAY);
+    bool low = fr < hwMinFree;
+    if (low) hwMinFree = fr, hwMinAt = millis(), hwTotalAtMin = 0;
+    for (int i = 0; i < hwN; i++) {
+        hw[i].now = 0;
+        if (low) hw[i].atMin = hw[i].blocksAtMin = 0;
+    }
+    for (size_t i = 0; i < hwTotN; i++) {
+        HwTask *s = hwSlot(hwTot[i].task, nLive);
+        if (!s) continue;
+        s->now = hwTot[i].size[0];
+        if (s->now > s->peak) s->peak = s->now;
+        if (low) s->atMin = s->now, s->blocksAtMin = hwTot[i].count[0], hwTotalAtMin += s->now;
+    }
+    hwSamples++;
+    xSemaphoreGive(hwLock);
+}
+
+void hwLoop(void *) {
+    for (;;) {
+        if (hwOn) hwSample();
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+}
+}  // namespace
+
+bool heapWatch(bool on) {
+    if (!hwLock) hwLock = xSemaphoreCreateMutexStatic(&hwLockMem);
+    if (on) {
+        xSemaphoreTake(hwLock, portMAX_DELAY);
+        hwN = 0, hwMinFree = UINT32_MAX, hwMinAt = 0, hwSamples = 0, hwTotalAtMin = 0;
+        xSemaphoreGive(hwLock);
+        // above the network task (18) so the lowest moments are seen, below the radio (23)
+        if (!hwTask) hwTask = xTaskCreateStaticPinnedToCore(hwLoop, "heapwatch", sizeof hwStack, nullptr, 22, hwStack, &hwTcb, 1);
+    }
+    hwOn = on;
+    return true;
+}
+
+void heapWatchDump(void (*line)(const char *, void *), void *ctx) {
+    char l[160];
+    xSemaphoreTake(hwLock ? hwLock : (hwLock = xSemaphoreCreateMutexStatic(&hwLockMem)), portMAX_DELAY);
+    snprintf(l, sizeof l, "HEAPWATCH on=%d samples=%u min_free=%u at=%ums tracked_at_min=%u now_free=%u", (int)hwOn,
+             (unsigned)hwSamples, (unsigned)(hwSamples ? hwMinFree : 0), (unsigned)hwMinAt, (unsigned)hwTotalAtMin,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    line(l, ctx);
+    bool done[HW_TASKS] = {};
+    for (int k = 0; k < hwN; k++) {   // by peak, largest first
+        int b = -1;
+        for (int i = 0; i < hwN; i++)
+            if (!done[i] && (b < 0 || hw[i].peak > hw[b].peak)) b = i;
+        done[b] = true;
+        snprintf(l, sizeof l, "HEAPWATCH task=%s now=%u peak=%u at_min=%u blocks_at_min=%u", hw[b].name, (unsigned)hw[b].now,
+                 (unsigned)hw[b].peak, (unsigned)hw[b].atMin, (unsigned)hw[b].blocksAtMin);
+        line(l, ctx);
+    }
+    xSemaphoreGive(hwLock);
+}
+#else
+bool heapWatch(bool) { return false; }
+void heapWatchDump(void (*)(const char *, void *), void *) {}
+#endif
 
 void *allocRegion(size_t bytes) { return heap_caps_aligned_alloc(8, bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT); }
 void freeRegion(void *p) { heap_caps_free(p); }

@@ -1056,7 +1056,7 @@ void answerOnce(const char *question, bool again) {
     st.work = 0;
     st.heapMin = -1;
     Arena &arena = mem::arena(mem::TURN);
-    bool held = mem::take(mem::TURN);   // from the heap while she answers (D59)
+    bool held = mem::take(mem::TURN);   // carved at boot (D60): there unless the boot could not carve it
     if (held) arena.reset();
     Mem *m = held ? static_cast<Mem *>(arena.alloc(sizeof(Mem))) : nullptr;
     bool out = false;
@@ -1258,7 +1258,7 @@ void answerOnce(const char *question, bool again) {
         }
         st.seconds = (hal::ms() - t0) / 1000;
     }
-    if (held) arena.reset(), mem::give(mem::TURN);
+    if (held) arena.reset();   // kept: carved, never lent (D60)
     tr::setStep(0);
     pausedNow = false;
     saidWaiting = false;

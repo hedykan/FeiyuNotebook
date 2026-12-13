@@ -15,11 +15,12 @@ enum Id : uint8_t { REC, TLS, TURN, WORK, READ, NET, STORAGE, COUNT };
 
 // the recording's ring: 6 chunks of 128 ms (nb/rec.cpp), so a card busy for ~0.4 s loses nothing
 constexpr uint32_t REC_BYTES = 24 * 1024u;
-// every allocation of a TLS connection: the handshake and the two record buffers (16.7 + 4.4 KB),
-// ~40 KB at the peak (D79); what does not fit goes to the heap and is counted (MEM tls)
-constexpr uint32_t TLS_BYTES = 40 * 1024u;
-// the feiyu task's turn: her question's windows (core/agent, ~14 KB). Taken from the heap while she
-// answers, not carved (D59)
+// every allocation of a TLS connection: the handshake and the two record buffers (16.7 + 4.4 KB).
+// Measured 17.5 KB at the peak (12-13, DeepSeek and DashScope, one connection at a time; was 40 KB,
+// D60); what does not fit goes to the heap and is counted (MEM tls heap_fallbacks)
+constexpr uint32_t TLS_BYTES = 24 * 1024u;
+// the feiyu task's turn: her question's windows (core/agent, ~14 KB). Carved at boot (D60: taken
+// from the heap while she answered, D59, it was not always there in one piece)
 constexpr uint32_t TURN_BYTES = 16 * 1024u;
 // the notebook's inbox work (nb/worker.cpp): the words and the reply over them 12, the notebook's
 // scratch 8, the latest notes 4.6, the items 1.7; requests are sent as they are built (no buffer).

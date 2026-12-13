@@ -126,7 +126,7 @@ void sayLine(Gfx &g, bool setupToo = false) {
     bool setup = false;
     if (!s[0] && setupToo) setup = (s = guide::hint())[0];
     if (!s[0]) s = worker::said().text;
-    if (!s[0]) s = tr("按住侧键或 Tab，对我说", "Hold G0 or Tab and talk to me");
+    if (!s[0]) s = tr("按住侧键、Tab 或空格，对我说", "Hold G0, Tab or Space and talk to me");
     g.hline(0, SAY_Y - 1, W, T.line);
     mascotHead(g, mood(), 2, SAY_Y + 1, true);
     g.text(FONT8, s, 15, SAY_Y + 2, setup ? T.acc : worker::said().bad && !doing(setupToo)[0] ? T.warn : T.text, AL_L, W - 18);
@@ -239,7 +239,7 @@ public:
         header(g, IC_EDIT, tr("肥鱼笔记本", "Feiyu Notebook"), tr("收件箱", "Inbox"), a.status);
         const int w = W, rows_ = (SAY_Y - 1 - BODY_Y) / ROW_H;
         os::Lock l(rowsLock);
-        if (!nRows) paragraph(g, FONT12, rowsReady ? tr("还没有记录。按住侧键或 Tab 说话，或按 N 打字。", "Nothing yet. Hold G0 or Tab and talk, or press N to type.") : tr("读取中…", "Reading…"), 6, BODY_Y + 8, w - 12, 6, T.dim, TURN_LH);
+        if (!nRows) paragraph(g, FONT12, rowsReady ? tr("还没有记录。按住侧键、Tab 或空格说话，或按 N 打字。", "Nothing yet. Hold G0, Tab or Space and talk, or press N to type.") : tr("读取中…", "Reading…"), 6, BODY_Y + 8, w - 12, 6, T.dim, TURN_LH);
         int top = sel >= rows_ ? sel - rows_ + 1 : 0;
         for (int i = top; i < nRows && i < top + rows_; ++i) {
             const Row &r = rows[i];
@@ -1182,7 +1182,7 @@ public:
         header(g, IC_EDIT, tr("肥鱼", "Feiyu"), tr("问答", "Chat"), a.status);
         const int x = 4, w = W - 8, top = BODY_Y + 2, rows = (SAY_Y - 2 - top) / TURN_LH;
         if (!nTurns)
-            paragraph(g, FONT12, tr("按住侧键或 Tab 对我说：记一件事、找一篇笔记、问个问题。", "Hold G0 or Tab and tell me: something to take down, a note to find, a question."), x, top + 4, w - 40, 6, T.dim, TURN_LH);
+            paragraph(g, FONT12, tr("按住侧键、Tab 或空格对我说：记一件事、找一篇笔记、问个问题。", "Hold G0, Tab or Space and tell me: something to take down, a note to find, a question."), x, top + 4, w - 40, 6, T.dim, TURN_LH);
         int lines[TURNS], total = 0;
         for (int i = 0; i < nTurns; ++i) lines[i] = paragraphLines(FONT12, turns[i].text, w), total += lines[i];
         if (up > total - rows) up = total > rows ? total - rows : 0;

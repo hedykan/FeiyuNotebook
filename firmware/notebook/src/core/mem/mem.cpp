@@ -34,8 +34,8 @@ bool begin() {
     if (ok) return true;
     bool all = true;
     // the biggest first, while the heap is still in one piece
-    static const Id order[] = {TLS, REC, READ};
-    lentOut[TURN] = lentOut[WORK] = true;   // taken while used (D59)
+    static const Id order[] = {TLS, REC, TURN, READ};
+    lentOut[WORK] = true;   // taken while used (D59); the turn is carved (D60)
     for (Id id : order) {
         Region &r = regions[id];
         void *b = hal::allocRegion(r.size);
