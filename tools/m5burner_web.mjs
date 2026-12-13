@@ -20,6 +20,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { changeLog } from './release_notes.mjs';
+import { RETRY_CODES, signedHeaders } from './m5burner_websign.mjs';
 
 const API = 'https://burner.m5stack.com/api/v1';
 const TOKEN_FILE = join(homedir(), '.config/feiyuos/m5burner_web_token');
@@ -60,13 +61,20 @@ async function call(method, path, body, auth = true) {
     headers['content-type'] = 'application/json';
     body = JSON.stringify(body);
   }
-  const response = await fetch(API + path, { method, headers, body });
-  const text = await response.text();
-  let data = {};
-  try {
-    data = text ? JSON.parse(text) : {};
-  } catch {
-    data = { raw: text.slice(0, 300) };
+  // every request signed as the store's own client does (m5burner_websign.mjs); a session or a
+  // clock that ran out: a new session and once more
+  let response, text, data;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const signed = { ...headers, ...(await signedHeaders(method, API + path, headers, body, attempt > 0)) };
+    response = await fetch(API + path, { method, headers: signed, body });
+    text = await response.text();
+    data = {};
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      data = { raw: text.slice(0, 300) };
+    }
+    if (response.status !== 403 || !RETRY_CODES.includes(data.data?.errorCode)) break;
   }
   const code = data.code ?? response.status;
   if (!response.ok || code >= 400) die(`${method} ${path}: HTTP ${response.status} ${data.msg ?? ''} ${JSON.stringify(data.data ?? data.raw ?? '').slice(0, 200)}`);
