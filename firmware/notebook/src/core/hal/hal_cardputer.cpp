@@ -186,7 +186,7 @@ bool keyHeld(uint8_t code, char ch) {
     case K_DOWN: return kb.isKeyPressed('.');
     case K_LEFT: return kb.isKeyPressed(',');
     case K_RIGHT: return kb.isKeyPressed('/');
-    case K_CHAR: return ch && kb.isKeyPressed(ch);
+    case K_CHAR: return ch == ' ' ? kb.keysState().space : ch && kb.isKeyPressed(ch);
     default: return false;
     }
 }

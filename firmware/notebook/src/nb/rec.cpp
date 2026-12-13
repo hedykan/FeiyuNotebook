@@ -34,7 +34,7 @@ constexpr int WARMUP = 1024;   // the first 64 ms are dropped as well
 constexpr int FADE = 64;       // the first samples kept fade in (no click)
 
 int16_t *buf = nullptr;        // RING x CHUNK: the recording region (mem::REC)
-int16_t warm[WARMUP];          // the warm-up, dropped (2 KB: static, beside the ring)
+static_assert(WARMUP <= CHUNK, "the warm-up fits in the ring's last chunk");
 os::Signal go;
 std::atomic<bool> busy{false}, held{false}, isLive{false};
 std::atomic<uint32_t> recMs{0}, perPiece{120000};
@@ -87,8 +87,10 @@ void run(void *) {
         bool ok = hal::micBegin(RATE);
         if (!ok) snprintf(why, sizeof why, "the microphone did not start");
         // the warm-up is in when its last two samples are no longer the mark: the microphone gives sound
+        // the warm-up in the ring's last chunk: it is handed to the microphone only once the warm-up is
+        // in (D60: was a static 2 KB of its own); the rest of the ring right behind it, no gap
+        int16_t *warm = chunk(RING - 1);
         for (int i = 0; i < WARMUP; ++i) warm[i] = MARK;
-        // the warm-up in a buffer of its own (the static one below), then the ring right behind it: no gap
         uint32_t queued = 0, written = 0;   // chunks handed to the microphone / written to the card
         if (ok && !hal::micQueue(warm, WARMUP)) ok = false;
         for (; ok && queued < (uint32_t)RING - 1; ++queued) hal::micQueue(chunk(queued), CHUNK);
@@ -188,7 +190,7 @@ void begin() {
     buf = static_cast<int16_t *>(mem::block(mem::REC));
     if (buf) mem::report(mem::REC, RING * CHUNK * sizeof(int16_t));
     // core 1, away from Wi-Fi and the feiyu task (D48): the microphone's interrupt and task go with it
-    if (!buf || os::spawn({"nbrec", run, nullptr, 6 * 1024, 1, 2}) < 0) consoleWrite("ERR nb: no recording task");
+    if (!buf || os::spawn({"nbrec", run, nullptr, 5 * 1024, 1, 2})   /* peak 2.2 KB (D60) */ < 0) consoleWrite("ERR nb: no recording task");
 }
 
 bool start() {

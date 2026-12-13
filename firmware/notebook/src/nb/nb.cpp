@@ -34,7 +34,7 @@ namespace fy::nb {
 
 namespace {
 
-std::atomic<bool> testHold{false}, testG0{false};   // the desktop has neither key held: nbkey hold / nbkey g0
+std::atomic<bool> testHold{false}, testG0{false}, testSpace{false};   // the desktop has no key held: nbkey hold / g0 / space
 bool g0Was = false;
 
 bool g0Down() {
@@ -43,6 +43,12 @@ bool g0Down() {
 #else
     return testG0;
 #endif
+}
+
+// Space held where nothing is typed: a talk key like G0 (D61); on a typing page it is a space
+bool spaceDown(App &a) {
+    Page *p = a.top();
+    return p && !p->textMode() && (testSpace || hal::keyHeld(K_CHAR, ' '));
 }
 
 bool onStack(App &a, const char *route) {
@@ -66,8 +72,8 @@ void phoneTick(App &a) {
 // from any page (Tab does that through the core's ask route)
 void onTick(const Event &ev, void *) {
     App &a = app();
-    bool g0 = g0Down();
-    // the talk keys: Tab, G0, and in portrait ' (the hand is on the keyboard's right half, D29)
+    bool g0 = g0Down() || spaceDown(a);   // G0 or Space: held talks, a tap opens her page
+    // the talk keys: Tab, G0, Space, and in portrait ' (the hand is on the keyboard's right half, D29)
     rec::setHeld(hal::keyHeld(K_TAB, 0) || (portrait() && hal::keyHeld(K_CHAR, '\'')) || g0 || testHold);
     bool onSheet = !strcmp(a.route(), ROUTE_ASK);
     if (onSheet && !rec::recording()) {   // the recording ended: its sheet goes (never from inside a draw)
@@ -271,9 +277,10 @@ Res doKey(Call &c) {
     const char *op = c.arg(0), *v = c.arg(1);
     if (!strcmp(op, "hold")) return testHold = !strcmp(v, "on"), c.ok("hold=%d", (int)testHold);
     if (!strcmp(op, "g0")) return testG0 = !strcmp(v, "down"), c.ok("g0=%d", (int)testG0);
-    return c.fail("usage", "nbkey hold on|off | nbkey g0 down|up");
+    if (!strcmp(op, "space")) return testSpace = !strcmp(v, "down"), c.ok("space=%d", (int)testSpace);
+    return c.fail("usage", "nbkey hold on|off | nbkey g0 down|up | nbkey space down|up");
 }
-const cmd::Arg A_KEY[] = {{"key", cmd::Kind::Word, false, "hold（说话键）或 g0（侧键）"}, {"state", cmd::Kind::Word, false, "on|off 或 down|up"}};
+const cmd::Arg A_KEY[] = {{"key", cmd::Kind::Word, false, "hold（说话键）、g0（侧键）或 space（空格）"}, {"state", cmd::Kind::Word, false, "on|off 或 down|up"}};
 
 const cmd::Cmd CMDS[] = {
     {"nb", A_NB, 2, cmd::HUMAN | cmd::AGENT, Cat::System, cmd::F_FEIYU, "肥鱼笔记本：记、找、打开笔记，收件箱（肥鱼的工具）",
@@ -287,7 +294,7 @@ const cmd::Cmd CMDS[] = {
      "后台打印 NB rec / asr / logged / organized / retry / failed 行。",
      "nb find 妈妈 电话\nnb web 上海 今天 天气\nnb note 12\nnb open 笔记/待办/给妈妈打电话.md\nnb status\nnb inject /tmp/a.wav /tmp/b.wav", doNb},
     {"nbkey", A_KEY, 2, cmd::HUMAN, Cat::Debug, cmd::F_FRONT, "模拟说话键、侧键（测试用）",
-     "nbkey hold on|off 模拟按住 / 松开说话键；nbkey g0 down|up 模拟侧键。在前台任务上立刻生效。", "nbkey hold on\nnbkey g0 down", doKey},
+     "nbkey hold on|off 模拟按住 / 松开说话键；nbkey g0 down|up 模拟侧键；nbkey space down|up 模拟空格（打字页上不算）。在前台任务上立刻生效。", "nbkey hold on\nnbkey g0 down", doKey},
 };
 
 }  // namespace

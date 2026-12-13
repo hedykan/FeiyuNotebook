@@ -315,6 +315,13 @@ def s_keys_record():
     check("NB rec dropped" in out, "G-11", "a tap is not kept (录音太短)")
     page = c.page("nbkey hold on\nkey tab\nwait 300\n")
     check(any(n.get("key") == "rec.state" for n in page), "G-10 G-11", "the recording sheet shows while held")
+    # Space is a talk key where nothing is typed (D61), and a space on the typing page
+    s = Card("record_space")
+    s.run(DATE + "nbkey space down\nwait 1500\nnbkey space up\nawait nb\n")
+    e = s.entries()
+    check(len(e) == 1 and all(x["state"] == "a" and int(x["ms"]) >= 900 for x in e.values()), "G-11", "holding Space records (D61)", str(e))
+    s.run("key n\nwait 200\nnbkey space down\nwait 1500\nnbkey space up\nwait 500\n")
+    check(len(s.entries()) == 1 and "NB rec start" not in s.out, "G-11", "on the typing page Space does not record (D61)", s.out[-300:])
 
 
 # ---------------------------------------------------------------------------------------- 肥鱼 (scripted DeepSeek)
