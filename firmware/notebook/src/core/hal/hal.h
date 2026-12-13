@@ -33,6 +33,15 @@ Status status();
 int freeHeap();                                    // bytes, -1 when unknown
 int heapLargest();                                 // largest free block, bytes, -1 when unknown
 int heapMinFree();                                 // lowest free heap since boot, -1 when unknown
+// A heap allocation that failed (D66), kept by the allocator's failure hook in a few static slots (the
+// hook takes nothing from the heap and writes nothing to the card) and told later by the front task
+struct AllocFail {
+    uint32_t ms, size, caps;
+    int free, largest;
+    char task[16];
+    uint32_t pc[6];   // where it was asked, innermost first (from heap_caps_malloc out); 0: none
+};
+bool allocFailTake(AllocFail &f, uint32_t &lost);  // the oldest not told yet; lost: dropped, slots full
 // debug libs only (CONFIG_HEAP_TASK_TRACKING): each task's heap sampled every 100 ms, its peak and
 // its share at the lowest free heap; false where the libs do not track it
 bool heapWatch(bool on);

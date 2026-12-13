@@ -48,6 +48,7 @@ void writeLine(const char *s) {
 int freeHeap() { return -1; }
 int heapLargest() { return -1; }
 int heapMinFree() { return -1; }
+bool allocFailTake(AllocFail &, uint32_t &lost) { return lost = 0, false; }
 bool heapWatch(bool) { return false; }
 void heapWatchDump(void (*)(const char *, void *), void *) {}
 void *allocRegion(size_t bytes) { return aligned_alloc(8, (bytes + 7) & ~(size_t)7); }

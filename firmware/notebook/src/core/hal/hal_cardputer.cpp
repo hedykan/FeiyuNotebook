@@ -5,6 +5,7 @@
 #include <SPI.h>
 #include <WiFi.h>
 #include <esp_heap_caps.h>
+#include <esp_debug_helpers.h>
 #include <esp_system.h>
 #include <esp_wifi.h>
 #include <driver/i2s_std.h>
@@ -26,12 +27,17 @@ static os::Mutex consoleM;   // lines from different tasks never interleave
 static bool radioOn_ = false;
 static void micSetup();   // below, with the microphone
 
+namespace {
+void onAllocFail(size_t size, uint32_t caps, const char *);   // below, with its slots (D66)
+}
+
 void begin() {
     Serial.begin(115200);
     char line[64];
     snprintf(line, sizeof line, "BOOT feiyu %s reset=%d", FY_VERSION, (int)esp_reset_reason());
     writeLine(line);
     enableLoopWDT();   // the front task's watchdog (D39): a front loop stuck for 5 s reboots, reset=task_wdt
+    heap_caps_register_failed_alloc_callback(onAllocFail);   // every failed allocation logged (D66)
     auto cfg = M5.config();
     M5Cardputer.begin(cfg, true);
     micSetup();   // before anything else takes memory: its DMA buffers and task stay (docs/11)
@@ -247,6 +253,51 @@ void writeLine(const char *s) {
 int freeHeap() { return (int)ESP.getFreeHeap(); }
 int heapLargest() { return (int)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT); }
 int heapMinFree() { return (int)ESP.getMinFreeHeap(); }
+
+namespace {
+// the failure hook (D66): runs in whatever task asked, maybe a driver's, maybe holding its locks, so
+// it only fills a slot under a spinlock; the front task tells it (app watchHeap)
+constexpr int AF_SLOTS = 4;
+AllocFail afSlot[AF_SLOTS];
+int afHead = 0, afCount = 0;
+uint32_t afLost = 0;
+portMUX_TYPE afMux = portMUX_INITIALIZER_UNLOCKED;
+
+uint32_t stackPc(uint32_t pc) {   // a return address as the windowed ABI keeps it, made a code address
+    if (pc & 0x80000000) pc = (pc & 0x3fffffff) | 0x40000000;
+    return pc - 3;
+}
+
+void onAllocFail(size_t size, uint32_t caps, const char *) {
+    AllocFail f{};
+    f.ms = millis(), f.size = (uint32_t)size, f.caps = caps;
+    f.free = (int)heap_caps_get_free_size(MALLOC_CAP_8BIT);
+    f.largest = (int)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+    const char *t = xPortInIsrContext() ? "isr" : pcTaskGetName(nullptr);
+    snprintf(f.task, sizeof f.task, "%s", t ? t : "?");
+    esp_backtrace_frame_t fr{};
+    esp_backtrace_get_start(&fr.pc, &fr.sp, &fr.next_pc);
+    // the first frame is the allocator's failure report (heap_caps_alloc_failed): skipped; then
+    // heap_caps_malloc (and malloc, when asked through it) and who asked
+    for (int i = -1; i < 6; ++i) {
+        if (i >= 0) f.pc[i] = stackPc(fr.pc);
+        if (!fr.next_pc || !esp_backtrace_get_next_frame(&fr)) break;
+    }
+    portENTER_CRITICAL_SAFE(&afMux);
+    if (afCount == AF_SLOTS) ++afLost;
+    else afSlot[(afHead + afCount++) % AF_SLOTS] = f;
+    portEXIT_CRITICAL_SAFE(&afMux);
+}
+}  // namespace
+
+bool allocFailTake(AllocFail &f, uint32_t &lost) {
+    portENTER_CRITICAL(&afMux);
+    bool any = afCount > 0;
+    if (any) f = afSlot[afHead], afHead = (afHead + 1) % AF_SLOTS, --afCount;
+    lost = afLost, afLost = 0;
+    portEXIT_CRITICAL(&afMux);
+    return any;
+}
 
 #if CONFIG_HEAP_TASK_TRACKING
 }  // namespace fy::hal

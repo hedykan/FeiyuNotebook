@@ -608,6 +608,21 @@ int App::perfReport(char *out, int cap) {
 // allocations that went to the heap. The heap's worst moment happens in another task between two frames; what runs then is
 // still running a frame later (the 11-21 hunt: a first request took it from 31 KB to 0.5 KB).
 void App::watchHeap() {
+    // a failed allocation, from any task (D66): to the card's error log, with what was going on
+    hal::AllocFail f;
+    uint32_t lost = 0;
+    while (hal::allocFailTake(f, lost) || lost) {
+        char ag[160];
+        agent::statusLine(ag, sizeof ag);
+        if (lost) logs::put(logs::ERR, "MEMFAIL lost=%u (more failed than kept)", (unsigned)lost);
+        if (!f.size) break;
+        logs::put(logs::ERR,
+                  "MEMFAIL size=%u caps=0x%x task=%s free=%d largest=%d t=%u route=%s %.48s pc=%08x %08x %08x %08x %08x %08x",
+                  (unsigned)f.size, (unsigned)f.caps, f.task, f.free, f.largest, (unsigned)f.ms, route(), ag + 6,
+                  (unsigned)f.pc[0], (unsigned)f.pc[1], (unsigned)f.pc[2], (unsigned)f.pc[3], (unsigned)f.pc[4],
+                  (unsigned)f.pc[5]);
+        f = hal::AllocFail{};
+    }
     int m = hal::heapMinFree();
     if (m < 0) return;
     if (heapLow_ < 0) {

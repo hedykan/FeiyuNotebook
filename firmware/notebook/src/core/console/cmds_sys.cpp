@@ -89,6 +89,14 @@ Res doSecret(Call &c) {
 }
 
 Res doMem(Call &c) {
+    if (!strcmp(c.arg(0, ""), "fail")) {   // a block too big on purpose: its MEMFAIL line in the error log (D66)
+        int n = c.num(1, 200000);
+        void *p = n > 0 ? malloc((size_t)n) : nullptr;
+        bool got = p != nullptr;
+        free(p);
+        return got ? c.ok("got %d bytes: nothing failed", n) : c.ok("%d bytes refused: MEMFAIL in the error log next frame", n);
+    }
+    if (*c.arg(0, "")) return c.fail("usage", "mem | mem fail [bytes]");
     mem::dump([](const char *l, void *ctx) { static_cast<Call *>(ctx)->line(l); }, &c);
     return c.ok();
 }
@@ -340,6 +348,8 @@ const Arg A_HELP[] = {{"name", Kind::Word, true, "命令名；debug 列出调试
 const Arg A_SET[] = {{"key", Kind::Word, true, "设置项：language（zh|en）brightness volume（0–10）clicks autosave（on|off）sleep（息屏：off 30s 1m 2m 5m 10m）netchats（联网卡带每张每天和模型对话的次数，缺省 100，D141）looks（每天用 look 看画面的次数，缺省 30，D145）"},
                      {"value", Kind::Text, true, "新值"}};
 const Arg A_AGENT[] = {{"op", Kind::Word, false, "status 或 stop"}};
+const Arg A_MEM[] = {{"op", Kind::Word, true, "fail：故意申请一次过大的内存，验证错误日志里的 MEMFAIL"},
+                     {"bytes", Kind::Int, true, "申请多少字节，缺省 200000"}};
 const Arg A_HW[] = {{"op", Kind::Word, false, "start、stop 或 show"}};
 const Arg A_ONOFF[] = {{"state", Kind::Word, false, "on 或 off"}};
 const Arg A_FPS[] = {{"ms", Kind::Int, false, "每帧最短毫秒数：33 为正常的 30 帧，0 为不限"}};
@@ -365,10 +375,11 @@ const Cmd SYS[] = {
      "help\nhelp read", doHelp},
     {"version", nullptr, 0, cmd::HUMAN | cmd::AGENT | cmd::CART, Cat::System, 0, "固件版本", "输出 VERSION <版本号>。",
      "version", doVersion},
-    {"mem", nullptr, 0, HA, Cat::System, cmd::F_FRONT, "内存分区、堆与任务栈",
+    {"mem", A_MEM, 2, HA, Cat::System, cmd::F_FRONT, "内存分区、堆与任务栈",
      "每行以 MEM 开头：各内存区（game net storage agent voice）的大小、已用、峰值，开机各阶段的空闲堆，"
      "预留是否还放得下（budget … fits=yes|no），当前堆与最大连续块，各任务栈的峰值。"
-     "/sys/status 的末尾是同样的内容。",
+     "/sys/status 的末尾是同样的内容。mem fail [字节] 故意申请一次过大的内存（缺省 200000），"
+     "下一帧错误日志里应出现一行 MEMFAIL（任何堆申请失败都会记一行：任务、字节数、空闲、最大块、调用地址）。",
      "mem", doMem},
     {"heapwatch", A_HW, 1, cmd::HUMAN, Cat::Debug, 0, "各任务占用的堆（只在调试版底层库里可用）",
      "start 清零并每 100 毫秒采样一次各任务当前占用的堆；show 按峰值从大到小打出每个任务的当前、峰值和堆最低那一刻的占用；stop 停止采样。",
