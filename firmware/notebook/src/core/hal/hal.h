@@ -33,6 +33,10 @@ Status status();
 int freeHeap();                                    // bytes, -1 when unknown
 int heapLargest();                                 // largest free block, bytes, -1 when unknown
 int heapMinFree();                                 // lowest free heap since boot, -1 when unknown
+// debug libs only (CONFIG_HEAP_TASK_TRACKING): each task's heap sampled every 100 ms, its peak and
+// its share at the lowest free heap; false where the libs do not track it
+bool heapWatch(bool on);
+void heapWatchDump(void (*line)(const char *, void *), void *ctx);
 void *allocRegion(size_t bytes);                   // 8-byte aligned internal RAM for a memory region
 void freeRegion(void *p);                          // a region's memory back to the heap (lent, D56)
 void restart();                                    // reboot the device

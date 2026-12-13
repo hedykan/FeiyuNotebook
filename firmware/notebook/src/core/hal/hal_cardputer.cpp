@@ -248,6 +248,116 @@ int freeHeap() { return (int)ESP.getFreeHeap(); }
 int heapLargest() { return (int)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT); }
 int heapMinFree() { return (int)ESP.getMinFreeHeap(); }
 
+#if CONFIG_HEAP_TASK_TRACKING
+}  // namespace fy::hal
+#include <esp_heap_task_info.h>
+namespace fy::hal {
+namespace {
+// all static: the watch itself takes nothing from the heap it measures
+constexpr int HW_TASKS = 32;
+struct HwTask {
+    TaskHandle_t t;
+    char name[16];
+    uint32_t now, peak, atMin, blocksAtMin;
+};
+HwTask hw[HW_TASKS];
+int hwN = 0;
+uint32_t hwMinFree = UINT32_MAX, hwMinAt = 0, hwSamples = 0, hwTotalAtMin = 0;
+volatile bool hwOn = false;
+heap_task_totals_t hwTot[HW_TASKS];
+size_t hwTotN = 0;
+TaskStatus_t hwLive[HW_TASKS];
+StaticTask_t hwTcb;
+StackType_t hwStack[4096];
+StaticSemaphore_t hwLockMem;
+SemaphoreHandle_t hwLock = nullptr;
+TaskHandle_t hwTask = nullptr;
+
+HwTask *hwSlot(TaskHandle_t t, UBaseType_t nLive) {
+    for (int i = 0; i < hwN; i++)
+        if (hw[i].t == t) return &hw[i];
+    if (hwN == HW_TASKS) return nullptr;
+    HwTask &s = hw[hwN++];
+    memset(&s, 0, sizeof s);
+    s.t = t;
+    const char *nm = t ? "(gone)" : "(no task)";   // a deleted task's handle is not read
+    for (UBaseType_t i = 0; i < nLive; i++)
+        if (hwLive[i].xHandle == t) nm = hwLive[i].pcTaskName;
+    strlcpy(s.name, nm, sizeof s.name);
+    return &s;
+}
+
+void hwSample() {
+    UBaseType_t nLive = uxTaskGetSystemState(hwLive, HW_TASKS, nullptr);
+    heap_task_info_params_t p = {};
+    p.caps[0] = MALLOC_CAP_INTERNAL, p.mask[0] = MALLOC_CAP_INTERNAL;
+    p.totals = hwTot, p.num_totals = &hwTotN, p.max_totals = HW_TASKS;
+    hwTotN = 0;
+    heap_caps_get_per_task_info(&p);
+    uint32_t fr = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    xSemaphoreTake(hwLock, portMAX_DELAY);
+    bool low = fr < hwMinFree;
+    if (low) hwMinFree = fr, hwMinAt = millis(), hwTotalAtMin = 0;
+    for (int i = 0; i < hwN; i++) {
+        hw[i].now = 0;
+        if (low) hw[i].atMin = hw[i].blocksAtMin = 0;
+    }
+    for (size_t i = 0; i < hwTotN; i++) {
+        HwTask *s = hwSlot(hwTot[i].task, nLive);
+        if (!s) continue;
+        s->now = hwTot[i].size[0];
+        if (s->now > s->peak) s->peak = s->now;
+        if (low) s->atMin = s->now, s->blocksAtMin = hwTot[i].count[0], hwTotalAtMin += s->now;
+    }
+    hwSamples++;
+    xSemaphoreGive(hwLock);
+}
+
+void hwLoop(void *) {
+    for (;;) {
+        if (hwOn) hwSample();
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+}
+}  // namespace
+
+bool heapWatch(bool on) {
+    if (!hwLock) hwLock = xSemaphoreCreateMutexStatic(&hwLockMem);
+    if (on) {
+        xSemaphoreTake(hwLock, portMAX_DELAY);
+        hwN = 0, hwMinFree = UINT32_MAX, hwMinAt = 0, hwSamples = 0, hwTotalAtMin = 0;
+        xSemaphoreGive(hwLock);
+        // above the network task (18) so the lowest moments are seen, below the radio (23)
+        if (!hwTask) hwTask = xTaskCreateStaticPinnedToCore(hwLoop, "heapwatch", sizeof hwStack, nullptr, 22, hwStack, &hwTcb, 1);
+    }
+    hwOn = on;
+    return true;
+}
+
+void heapWatchDump(void (*line)(const char *, void *), void *ctx) {
+    char l[160];
+    xSemaphoreTake(hwLock ? hwLock : (hwLock = xSemaphoreCreateMutexStatic(&hwLockMem)), portMAX_DELAY);
+    snprintf(l, sizeof l, "HEAPWATCH on=%d samples=%u min_free=%u at=%ums tracked_at_min=%u now_free=%u", (int)hwOn,
+             (unsigned)hwSamples, (unsigned)(hwSamples ? hwMinFree : 0), (unsigned)hwMinAt, (unsigned)hwTotalAtMin,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    line(l, ctx);
+    bool done[HW_TASKS] = {};
+    for (int k = 0; k < hwN; k++) {   // by peak, largest first
+        int b = -1;
+        for (int i = 0; i < hwN; i++)
+            if (!done[i] && (b < 0 || hw[i].peak > hw[b].peak)) b = i;
+        done[b] = true;
+        snprintf(l, sizeof l, "HEAPWATCH task=%s now=%u peak=%u at_min=%u blocks_at_min=%u", hw[b].name, (unsigned)hw[b].now,
+                 (unsigned)hw[b].peak, (unsigned)hw[b].atMin, (unsigned)hw[b].blocksAtMin);
+        line(l, ctx);
+    }
+    xSemaphoreGive(hwLock);
+}
+#else
+bool heapWatch(bool) { return false; }
+void heapWatchDump(void (*)(const char *, void *), void *) {}
+#endif
+
 void *allocRegion(size_t bytes) { return heap_caps_aligned_alloc(8, bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT); }
 void freeRegion(void *p) { heap_caps_free(p); }
 void restart() { ESP.restart(); }

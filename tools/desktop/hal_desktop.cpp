@@ -48,6 +48,8 @@ void writeLine(const char *s) {
 int freeHeap() { return -1; }
 int heapLargest() { return -1; }
 int heapMinFree() { return -1; }
+bool heapWatch(bool) { return false; }
+void heapWatchDump(void (*)(const char *, void *), void *) {}
 void *allocRegion(size_t bytes) { return aligned_alloc(8, (bytes + 7) & ~(size_t)7); }
 void freeRegion(void *p) { free(p); }
 void restart() { writeLine("RESTART"); }   // the device starts again; here the run goes on

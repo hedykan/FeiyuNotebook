@@ -93,6 +93,17 @@ Res doMem(Call &c) {
     return c.ok();
 }
 
+Res doHeapWatch(Call &c) {
+    const char *op = c.arg(0);
+    if (!strcmp(op, "show")) {
+        hal::heapWatchDump([](const char *l, void *ctx) { static_cast<Call *>(ctx)->line(l); }, &c);
+        return c.ok();
+    }
+    if (strcmp(op, "start") && strcmp(op, "stop")) return c.fail("usage", "heapwatch start|stop|show");
+    if (!hal::heapWatch(!strcmp(op, "start"))) return c.fail("unsupported", "needs the debug libs (CONFIG_HEAP_TASK_TRACKING)");
+    return c.ok();
+}
+
 Res doPerf(Call &c) {   // stats since the last "perf", then reset
     char l[cmd::LINE];
     app().perfReport(l, sizeof l);
@@ -329,6 +340,7 @@ const Arg A_HELP[] = {{"name", Kind::Word, true, "命令名；debug 列出调试
 const Arg A_SET[] = {{"key", Kind::Word, true, "设置项：language（zh|en）brightness volume（0–10）clicks autosave（on|off）sleep（息屏：off 30s 1m 2m 5m 10m）netchats（联网卡带每张每天和模型对话的次数，缺省 100，D141）looks（每天用 look 看画面的次数，缺省 30，D145）"},
                      {"value", Kind::Text, true, "新值"}};
 const Arg A_AGENT[] = {{"op", Kind::Word, false, "status 或 stop"}};
+const Arg A_HW[] = {{"op", Kind::Word, false, "start、stop 或 show"}};
 const Arg A_ONOFF[] = {{"state", Kind::Word, false, "on 或 off"}};
 const Arg A_FPS[] = {{"ms", Kind::Int, false, "每帧最短毫秒数：33 为正常的 30 帧，0 为不限"}};
 const Arg A_SECRET[] = {{"op", Kind::Word, false, "list、set 或 unset"},
@@ -358,6 +370,9 @@ const Cmd SYS[] = {
      "预留是否还放得下（budget … fits=yes|no），当前堆与最大连续块，各任务栈的峰值。"
      "/sys/status 的末尾是同样的内容。",
      "mem", doMem},
+    {"heapwatch", A_HW, 1, cmd::HUMAN, Cat::Debug, 0, "各任务占用的堆（只在调试版底层库里可用）",
+     "start 清零并每 100 毫秒采样一次各任务当前占用的堆；show 按峰值从大到小打出每个任务的当前、峰值和堆最低那一刻的占用；stop 停止采样。",
+     "heapwatch start\nheapwatch show", doHeapWatch},
     {"perf", nullptr, 0, HA, Cat::System, cmd::F_FRONT, "上次 perf 以来的帧率与绘制耗时",
      "输出 PERF route=<页面> fps=<帧率> draw=<平均绘制> present=<平均推屏> max=<最长一帧> frames=<帧数> span=<时长> "
      "cap=<帧间隔上限> heap=<空闲堆>，然后清零重新计。量一段时间的帧率：先 perf，等一会儿，再 perf。",
