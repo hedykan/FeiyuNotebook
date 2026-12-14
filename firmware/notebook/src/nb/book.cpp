@@ -26,21 +26,10 @@ const char CATS_FILE[] = "/saves/nb/分类.md";
 const char *const FIRST_CATS[] = {"想法", "项目", "待办", "摘录", "知识", "生活", UNSORTED};
 const char TMP[] = "/agent/nb/cut.tmp";
 
-// text put together in a fixed buffer; too long is remembered, not cut silently
-struct Buf {
-    char *b;
-    int cap, n = 0;
-    bool over = false;
-    Buf(char *buf, int c) : b(buf), cap(c) { b[0] = 0; }
-    void add(const char *s, int len) {
-        if (n + len >= cap) {
-            over = true;
-            return;
-        }
-        memcpy(b + n, s, (size_t)len);
-        n += len;
-        b[n] = 0;
-    }
+// where pieces of text go: a fixed buffer (Buf) or a write that takes them as they come (Gen)
+struct Out {
+    virtual ~Out() {}
+    virtual void add(const char *s, int len) = 0;
     void add(const char *s) { add(s, (int)strlen(s)); }
     void add(const Str &s) { add(s.p, s.n); }
     void fmt(const char *f, ...) __attribute__((format(printf, 2, 3))) {
@@ -50,6 +39,49 @@ struct Buf {
         int k = vsnprintf(t, sizeof t, f, ap);
         va_end(ap);
         if (k > 0) add(t, k < (int)sizeof t ? k : (int)sizeof t - 1);
+    }
+};
+
+// text put together in a fixed buffer; too long is remembered, not cut silently
+struct Buf : Out {
+    char *b;
+    int cap, n = 0;
+    bool over = false;
+    Buf(char *buf, int c) : b(buf), cap(c) { b[0] = 0; }
+    using Out::add;
+    void add(const char *s, int len) override {
+        if (n + len >= cap) {
+            over = true;
+            return;
+        }
+        memcpy(b + n, s, (size_t)len);
+        n += len;
+        b[n] = 0;
+    }
+};
+
+// A text no buffer holds (D60: a note of any length): make() puts all of it every time the card asks
+// for a piece, and only the piece asked for is kept. A note is a few KB and a piece 512 bytes, so
+// making it again costs microseconds; the card write costs milliseconds.
+struct Gen : Out, fs::Source {
+    char *o = nullptr;
+    int cap = 0, got = 0;
+    uint32_t pos = 0, from = 0, seen = 0;
+    virtual void make() = 0;
+    int next(char *buf, int c) override {
+        o = buf, cap = c, from = pos, seen = 0, got = 0;
+        make();
+        pos += (uint32_t)got;
+        return got;
+    }
+    using Out::add;
+    void add(const char *s, int len) override {
+        uint32_t a = seen, b = seen + (uint32_t)len, end = from + (uint32_t)cap;
+        seen = b;
+        if (b <= from || a >= end) return;
+        uint32_t lo = a > from ? a : from, hi = b < end ? b : end;
+        memcpy(o + (lo - from), s + (lo - a), hi - lo);
+        if ((int)(hi - from) > got) got = (int)(hi - from);
     }
 };
 
@@ -94,18 +126,6 @@ void logPath(const char *day, char *out, int cap) { snprintf(out, cap, "%s/日�
 // the source of a piece of a note: its block in the log
 void sourceLink(const inbox::Entry &e, char *out, int cap) { snprintf(out, cap, "日志/%.7s/%s#^%s", e.day, e.day, e.block); }
 
-struct FileSource : fs::Source {
-    const char *path;
-    uint32_t at = 0;
-    explicit FileSource(const char *p) : path(p) {}
-    int next(char *buf, int cap) override {
-        fs::Result r;
-        int k = fs::readAt(sysId(), path, at, buf, cap, r);
-        if (k > 0) at += (uint32_t)k;
-        return k < 0 ? -1 : k;
-    }
-};
-
 // the file back to its first len bytes (there is no truncate: the bytes go through a temp file)
 bool cut(const char *path, long len) {
     fs::remove(sysId(), TMP);
@@ -118,13 +138,13 @@ bool cut(const char *path, long len) {
         if (k <= 0 || !fs::append(sysId(), TMP, buf, (size_t)k).ok()) return false;
         at += k;
     }
-    FileSource src(TMP);
+    fs::FileSource src(sysId(), TMP);
     bool ok = fs::writeFrom(sysId(), path, src, (size_t)len).ok();
     fs::remove(sysId(), TMP);
     return ok;
 }
 
-void todos(Buf &b, const Item &it, const char *heading) {
+void todos(Out &b, const Item &it, const char *heading) {
     if (!it.ntodos) return;
     b.fmt("\n%s\n", heading);
     for (int i = 0; i < it.ntodos; ++i) {
@@ -135,33 +155,77 @@ void todos(Buf &b, const Item &it, const char *heading) {
     }
 }
 
-void related(Buf &b, const Item &it, const Recent *rec, const char *heading) {
-    if (!it.nrelated) return;
+// the notes an item links to, "分类/标题" each (read from the index before the note is written)
+constexpr int LINK_BYTES = CAT_BYTES + TITLE_BYTES + 2;
+void related(Out &b, int n, const char (*rel)[LINK_BYTES], const char *heading) {
+    if (!n) return;
     b.fmt("\n%s\n", heading);
-    for (int i = 0; i < it.nrelated; ++i) {
-        const Recent &r = rec[it.related[i]];
-        b.fmt("- [[笔记/%s/%s]]\n", r.cat, r.title);
-    }
+    for (int i = 0; i < n; ++i) b.fmt("- [[笔记/%s]]\n", rel[i]);
 }
 
-void bodyOf(Buf &b, const Str &body) {
+void bodyOf(Out &b, const Str &body) {
     if (!body.n) return;   // a bare todo: only the 待办 list
     b.add(body);
     if (!body.n || body.p[body.n - 1] != '\n') b.add("\n");
 }
 
-// a tag as YAML takes it inside [ ]: no separators, no spaces
-void tag(Buf &b, const Str &t, bool first) {
+// a tag as YAML takes it inside [ ]: no separators, no spaces; false when nothing of it is left
+bool tag(Out &b, const Str &t, bool first) {
     char s[40];
     int n = 0;
     for (int i = 0; i < t.n && n < (int)sizeof s - 1; ++i)
         if (!strchr(" ,[]#:\"'{}\n\t", t.p[i])) s[n++] = t.p[i];
     s[n] = 0;
     n = (int)text::whole(s, (size_t)n), s[n] = 0;
-    if (!n) return;
+    if (!n) return false;
     if (!first) b.add(", ");
     b.add(s);
+    return true;
 }
+
+// a note as written: a new one whole, or what is added to one there
+struct NoteGen : Gen {
+    const Item *it = nullptr;
+    bool fresh = false;
+    const char *when = "", *src = "", *day = "";
+    int nrel = 0;
+    const char (*rel)[LINK_BYTES] = nullptr;
+    void make() override {
+        if (fresh) {
+            fmt("---\n创建: %s\n来源: \"[[%s]]\"\n分类: %s\n标签: [", when, src, it->cat);
+            bool first = true;
+            for (int t = 0; t < it->ntags; ++t)
+                if (tag(*this, it->tags[t], first)) first = false;
+            add("]\n整理: 大肥鱼（DeepSeek）\n---\n");
+            bodyOf(*this, it->body);
+            todos(*this, *it, "## 待办");
+            related(*this, nrel, rel, "## 相关");
+        } else {
+            fmt("\n## 补充 · %s %s\n来源：[[%s]]\n\n", day, when + 11, src);
+            bodyOf(*this, it->body);
+            todos(*this, *it, "### 待办");
+            related(*this, nrel, rel, "### 相关");
+        }
+    }
+};
+
+// a line of the index, "分类\t标题\t开头", into o (the line is cut up in place)
+bool parseLine(char *line, Recent &o) {
+    char *f[3] = {line, nullptr, nullptr};
+    for (int i = 1; i < 3; ++i) {
+        char *t = f[i - 1] ? strchr(f[i - 1], '\t') : nullptr;
+        if (t) *t = 0, f[i] = t + 1;
+    }
+    if (!f[1] || !f[2]) return false;
+    char *head = strchr(f[2], '\t');
+    if (head) *head++ = 0;
+    if (strlen(f[0]) >= CAT_BYTES || strlen(f[1]) > TITLE_BYTES) return false;
+    snprintf(o.cat, sizeof o.cat, "%s", f[0]);
+    snprintf(o.title, sizeof o.title, "%s", f[1]);
+    snprintf(o.head, sizeof o.head, "%s", head ? head : "");
+    return true;
+}
+constexpr int LINE_MAX = 256;   // an index line is about 100 bytes; longer is not one of ours
 
 void headOf(const Str &body, char *out) {
     int n = 0;
@@ -218,52 +282,72 @@ bool addCat(const char *name, char *why, int cap) {
     return true;
 }
 
-int recents(Recent *out, int cap, char *scratch) {
-    // the index's last SCRATCH bytes (about 100 writes), read backwards line by line, each note once
-    char *buf = scratch;
-    const long room = SCRATCH;
+bool recentLine(const RecentAt &at, Recent &out) {
+    char line[LINE_MAX];
+    if (at.len >= LINE_MAX) return false;
+    fs::Result r;
+    if (fs::readAt(sysId(), INDEX, at.off, line, at.len, r) != at.len) return false;
+    line[at.len] = 0;
+    return parseLine(line, out);
+}
+
+int recents(Recents &out, char *scratch) {
+    // the index's last 8 KB (about 80 writes), read backwards a scratch at a time, each note once; only
+    // where each line is is kept (D60), its fields read again when they are needed
+    constexpr long WINDOW = 8 * 1024;
+    out = Recents{};
+    out.read = recentLine;
     fs::Result r;
     long size = fs::size(sysId(), INDEX, r);
     if (size <= 0) return 0;
-    long from = size > room - 1 ? size - (room - 1) : 0;
-    int n = 0;
-    while (from + n < size) {
-        int k = fs::readAt(sysId(), INDEX, (uint32_t)(from + n), buf + n, (int)(size - from - n), r);
-        if (k <= 0) break;
-        n += k;
-    }
-    buf[n] = 0;
-    char *start = buf;
-    if (from > 0) {   // the first line is cut
-        char *nl = strchr(buf, '\n');
-        start = nl ? nl + 1 : buf + n;
-    }
-    int got = 0;
-    for (char *end = buf + n; end > start && got < cap;) {
-        if (end[-1] == '\n') *--end = 0;
-        char *line = end;
-        while (line > start && line[-1] != '\n') --line;
-        end = line;
-        char *f[3] = {line, nullptr, nullptr};
-        for (int i = 1; i < 3; ++i) {
-            char *t = f[i - 1] ? strchr(f[i - 1], '\t') : nullptr;
-            if (t) *t = 0, f[i] = t + 1;
+    const long floor = size > WINDOW ? size - WINDOW : 0;
+    uint32_t keys[MAX_RECENT];
+    long end = size;
+    while (end > floor && out.n < MAX_RECENT) {
+        long lo = end - (SCRATCH - 1) > floor ? end - (SCRATCH - 1) : floor;
+        int n = fs::readAt(sysId(), INDEX, (uint32_t)lo, scratch, (int)(end - lo), r);
+        if (n != (int)(end - lo)) break;
+        int e = n;   // lines end at e, from the back
+        for (;;) {
+            int s = e;
+            while (s > 0 && scratch[s - 1] != '\n') --s;
+            if (s == 0 && lo > 0) break;   // its start is before this piece (or, at the window's floor, cut)
+            if (e - s > 0 && e - s < LINE_MAX && out.n < MAX_RECENT) {
+                char line[LINE_MAX];
+                memcpy(line, scratch + s, (size_t)(e - s));
+                line[e - s] = 0;
+                Recent o;
+                if (parseLine(line, o)) {
+                    uint32_t key = nameHash(o.title, (int)strlen(o.title), nameHash(o.cat, (int)strlen(o.cat)) ^ 0x9e37u);
+                    bool seen = false;
+                    for (int i = 0; i < out.n && !seen; ++i) seen = keys[i] == key;
+                    if (!seen) {
+                        keys[out.n] = key;
+                        RecentAt &a = out.at[out.n++];
+                        a.off = (uint32_t)(lo + s), a.len = (uint16_t)(e - s);
+                        a.title = nameHash(o.title, (int)strlen(o.title));
+                        a.promptLen = (uint16_t)(2 + jsonLen(o.title, (int)strlen(o.title)) + 3 + jsonLen(o.cat, (int)strlen(o.cat)) + 3 +
+                                                 jsonLen(o.head, (int)strlen(o.head)) + 2);
+                    }
+                }
+            }
+            if (s == 0) {
+                e = 0;
+                break;
+            }
+            e = s - 1;
         }
-        if (!f[1] || !f[2]) continue;
-        char *head = strchr(f[2], '\t');
-        if (head) *head++ = 0;
-        bool seen = false;
-        for (int i = 0; i < got && !seen; ++i) seen = !strcmp(out[i].cat, f[0]) && !strcmp(out[i].title, f[1]);
-        if (seen || strlen(f[0]) >= CAT_BYTES || strlen(f[1]) > TITLE_BYTES) continue;
-        Recent &o = out[got++];
-        snprintf(o.cat, sizeof o.cat, "%s", f[0]);
-        snprintf(o.title, sizeof o.title, "%s", f[1]);
-        snprintf(o.head, sizeof o.head, "%s", head ? head : "");
+        if (lo == floor) break;
+        if (e == n) {   // no line ends in a whole piece: not an index line, skipped
+            end = lo;
+            continue;
+        }
+        end = lo + e;
     }
-    return got;
+    return out.n;
 }
 
-bool logWords(inbox::Entry &e, const char *words, uint32_t at, char *scratch, char *why, int cap) {
+bool logWords(inbox::Entry &e, const char *words, uint32_t at, char *why, int cap) {
     char hm[6], p[96];
     dayOf(at, e.day, e.block, hm);
     logPath(e.day, p, sizeof p);
@@ -271,14 +355,13 @@ bool logWords(inbox::Entry &e, const char *words, uint32_t at, char *scratch, ch
     int h = 0;
     if (!exists(p)) h = snprintf(head, sizeof head, "# %s\n\n", e.day);
     h += snprintf(head + h, sizeof head - h, "### %s · %s ^%s\n", hm, e.src == 'k' ? "键盘" : "语音", e.block);
-    // one append, so a retry never finds half a block: header, words and the blank line together
-    size_t wl = strlen(words);
-    char *buf = scratch;
-    if ((size_t)h + wl + 2 >= (size_t)SCRATCH) return snprintf(why, cap, "the words are too long for the log (%u bytes)", (unsigned)wl), false;
-    memcpy(buf, head, (size_t)h);
-    memcpy(buf + h, words, wl);
-    memcpy(buf + h + wl, "\n\n", 2);
-    fs::Result r = fs::append(sysId(), p, buf, (size_t)h + wl + 2);
+    // one append, so a retry never finds half a block: header, words (read from their file as they are
+    // written, D60) and the blank line together
+    fs::BytesSource hs(head, (size_t)h), ts("\n\n", 2);
+    fs::FileSource ws(sysId(), words);
+    fs::Source *parts[] = {&hs, &ws, &ts};
+    fs::ConcatSource all(parts, 3);
+    fs::Result r = fs::appendFrom(sysId(), p, all);
     if (!r.ok()) return snprintf(why, cap, "log %s: %s", p, r.why), false;
     return true;
 }
@@ -309,18 +392,23 @@ bool rollback(int seq) {
     return ok;
 }
 
-bool apply(inbox::Entry &e, const Items &items, const Recent *rec, int nrec, char *scratch, char *why, int cap) {
+bool apply(inbox::Entry &e, const Items &items, const Recents &rec, char *scratch, char *why, int cap) {
     // where each item goes, written down before anything else (the record rollback follows)
     char paths[MAX_ITEMS][96];
     long lens[MAX_ITEMS];
     char titles[MAX_ITEMS][TITLE_BYTES + 4];
+    char cats[MAX_ITEMS][CAT_BYTES], heads[MAX_ITEMS][HEAD_BYTES];
     Buf j(scratch, SCRATCH);
     for (int i = 0; i < items.n; ++i) {
         const Item &it = items.it[i];
         fs::Result r;
-        if (it.target >= 0 && it.target < nrec) {
-            notePath(rec[it.target].cat, rec[it.target].title, paths[i], sizeof paths[i]);
-            snprintf(titles[i], sizeof titles[i], "%s", rec[it.target].title);
+        Recent t;
+        if (it.target >= 0) {
+            if (!rec.get(it.target, t)) return snprintf(why, cap, "could not read the index line of the note to add to"), false;
+            notePath(t.cat, t.title, paths[i], sizeof paths[i]);
+            snprintf(titles[i], sizeof titles[i], "%s", t.title);
+            snprintf(cats[i], sizeof cats[i], "%s", t.cat);
+            snprintf(heads[i], sizeof heads[i], "%s", t.head);
             lens[i] = fs::size(sysId(), paths[i], r);
             if (lens[i] < 0) return snprintf(why, cap, "the note to add to is gone: %s", paths[i]), false;
         } else {
@@ -335,6 +423,8 @@ bool apply(inbox::Entry &e, const Items &items, const Recent *rec, int nrec, cha
                 if (!taken) break;
                 if (k == 9) return snprintf(why, cap, "too many notes named %s", base), false;
             }
+            snprintf(cats[i], sizeof cats[i], "%s", it.cat);
+            headOf(it.body.n ? it.body : it.todos[0].text, heads[i]);   // a bare todo: its first todo
             lens[i] = -1;
         }
         j.fmt("%s\t%ld\n", paths[i], lens[i]);
@@ -349,25 +439,17 @@ bool apply(inbox::Entry &e, const Items &items, const Recent *rec, int nrec, cha
     snprintf(when, sizeof when, "%04d-%02d-%02dT%02d:%02d", L.y, L.mo, L.d, L.h, L.mi);
     for (int i = 0; i < items.n; ++i) {
         const Item &it = items.it[i];
-        Buf b(scratch, SCRATCH);
-        fs::Result r;
-        if (lens[i] < 0) {
-            b.fmt("---\n创建: %s\n来源: \"[[%s]]\"\n分类: %s\n标签: [", when, src, it.cat);
-            for (int t = 0; t < it.ntags; ++t) tag(b, it.tags[t], b.b[b.n - 1] == '[');
-            b.add("]\n整理: 大肥鱼（DeepSeek）\n---\n");
-            bodyOf(b, it.body);
-            todos(b, it, "## 待办");
-            related(b, it, rec, "## 相关");
-            if (!b.over) r = fs::write(sysId(), paths[i], b.b, (size_t)b.n);
-        } else {
-            b.fmt("\n## 补充 · %s %s\n来源：[[%s]]\n\n", e.day, when + 11, src);
-            bodyOf(b, it.body);
-            todos(b, it, "### 待办");
-            related(b, it, rec, "### 相关");
-            if (!b.over) r = fs::append(sysId(), paths[i], b.b, (size_t)b.n);
+        char rel[MAX_RELATED][LINK_BYTES];
+        int nrel = 0;
+        for (int q = 0; q < it.nrelated; ++q) {
+            Recent t;
+            if (rec.get(it.related[q], t)) snprintf(rel[nrel++], LINK_BYTES, "%s/%s", t.cat, t.title);
         }
-        if (b.over || !r.ok()) {
-            snprintf(why, cap, "%s: %s", paths[i], b.over ? "the note is too long" : r.why);
+        NoteGen g;   // written as it is made: no buffer holds the note (D60)
+        g.it = &it, g.fresh = lens[i] < 0, g.when = when, g.src = src, g.day = e.day, g.nrel = nrel, g.rel = rel;
+        fs::Result r = g.fresh ? fs::writeFrom(sysId(), paths[i], g, 0) : fs::appendFrom(sysId(), paths[i], g);
+        if (!r.ok()) {
+            snprintf(why, cap, "%s: %s", paths[i], r.why);
             rollback(e.seq);
             return false;
         }
@@ -405,13 +487,8 @@ bool apply(inbox::Entry &e, const Items &items, const Recent *rec, int nrec, cha
 
     // the index learns the notes just written (the latest last), so the next words can find them
     for (int i = 0; i < items.n; ++i) {
-        const Item &it = items.it[i];
-        char head[HEAD_BYTES];
-        const char *cat = it.target >= 0 ? rec[it.target].cat : it.cat;
-        if (it.target >= 0) snprintf(head, sizeof head, "%s", rec[it.target].head);
-        else headOf(it.body.n ? it.body : it.todos[0].text, head);   // a bare todo: its first todo
         char line[160];
-        int k = snprintf(line, sizeof line, "%s\t%s\t%s\n", cat, titles[i], head);
+        int k = snprintf(line, sizeof line, "%s\t%s\t%s\n", cats[i], titles[i], heads[i]);
         fs::append(sysId(), INDEX, line, (size_t)(k < (int)sizeof line ? k : (int)sizeof line - 1));
     }
 

@@ -112,28 +112,7 @@ char outlineFor[24] = "";    // the cartridge whose outline went with a result t
 
 // the cartridge's outline after a result, the first time she changes it in a question (D127): what
 // the game is to be stays in front of her without her reading it; bytes added
-size_t addOutline(char *out, size_t cap, const char *cart) {
-    char path[fs::PATH_LEN];
-    snprintf(path, sizeof path, "/carts/%s/outline.md", cart);
-    struct Into : fs::Sink {
-        char *p;
-        size_t cap, n = 0;
-        bool full = false;
-        void put(const char *s, size_t k, bool eol) override {
-            if (full || n + k + 2 > cap) return void(full = true);
-            memcpy(p + n, s, k), n += k;
-            if (eol) p[n++] = '\n';
-        }
-    } into;
-    int h = snprintf(out, cap, "\n[大纲 %s（这一轮第一次改这张卡带，给你看一次）]\n", path);
-    if (h < 0 || (size_t)h >= cap) return 0;
-    into.p = out + h, into.cap = cap - (size_t)h;
-    fs::Result r = fs::read(fs::Id{fs::Who::System, nullptr}, path, 1, 1 << 30, into);
-    if (!r.ok()) return 0;   // no outline: nothing to give
-    if (into.full) return (size_t)snprintf(out, cap, "\n[大纲 %s 放不下这里：read 它]", path);
-    out[h + into.n] = 0;
-    return (size_t)h + into.n;
-}
+void addOutline(struct Collect &res, const char *cart);   // below
 
 char stopText[480];
 const char *stopNote = nullptr;   // set: the next request goes without tools, this told last
@@ -149,13 +128,10 @@ int stepBudget() {   // 0: none
 }
 namespace {
 
-bool statusOf(const char *r, size_t n, char *out, int cap);   // below
 
 // a tool's result: the same error again (digits aside: line numbers move as she edits) counts toward
 // a stop; a test that passes starts over
-void watchErrors(const char *result, size_t n) {
-    char status[160];
-    bool ok = statusOf(result, n, status, sizeof status);
+void watchErrors(const char *status, bool ok) {
     if (ok) {
         if (!strncmp(status, "OK test", 7)) errRepeats = 0, lastErr[0] = 0, testPassed = true;
         return;
@@ -258,17 +234,26 @@ fs::Id agentId() {
 
 constexpr size_t SEND_PIECE = 4096;   // a request body's write (RequestBody::write): mbedTLS's record
 
-// a write's content goes to /tmp/fy-call<k> as it arrives and from there to its file (D139)
+// a write's content, an edit's old and new texts go to /tmp/fy-call<k>[o|n] as they arrive and
+// from there to their file (D139, D68)
 constexpr const char *SPOOL = "/tmp/fy-call";
+// an operation's result, on the card before it is added to the window (D68)
+constexpr const char *RESULT_FILE = "/tmp/fy-result";
+// there while a reply's tool calls are being answered: found at a question's start, the window is
+// mended (a half line cut, the calls left without a result answered "incomplete", D68)
+constexpr const char *OPEN_MARK = "/agent/window.open";
 
+// The agent block: 8 KB carved at boot (D60, D68). args, text and result lie one after another: while
+// a request goes out none of them is in use, and together they are its body's piece (SEND_PIECE).
 struct Mem {
-    char line[2048];
-    char args[TOOL_ARGS];   // a reply's tool calls; while a request goes out, its body's pieces (SEND_PIECE)
-    char text[2048];   // the reply's words (a summary can take most of it)
-    char result[RESULT_MAX + 1];
+    char line[512];          // an error body; while a stream comes, what is on its way to a spool file
+    char args[TOOL_ARGS];    // a reply's tool calls (long texts are spooled, D68)
+    char text[2048];         // the reply's words (a summary can take most of it)
+    char result[RESULT_HEAD + 1];   // an operation's result's start (all of it is on the card, D68)
     char io[512];    // bytes read from the card
-    char out[512];   // bytes on their way out (to the connection, or appended to the window)
+    char out[512];   // bytes on their way out (appended to the window)
 };
+static_assert(offsetof(Mem, result) + sizeof(Mem::result) - offsetof(Mem, args) >= SEND_PIECE, "args, text and result hold a piece");
 
 // ---------------------------------------------------------------- byte outputs
 
@@ -407,9 +392,9 @@ public:
     // The body goes out in pieces of SEND_PIECE: each write is one TLS record, and lwIP takes a whole
     // segment's pbuf for every record however small (TCP_OVERSIZE), so 512-byte records piled ~21 KB
     // of heap up while sending (11-21: the free heap fell to 108 bytes); 4 KB records, ~5 KB. The
-    // piece is m.args: it holds a reply's tool calls, never in use while a request goes out.
+    // piece starts at m.args and runs over text and result: none of them in use while a request goes out.
     bool write(net::Conn &conn) override {
-        ConnOut o(conn, m_.args, SEND_PIECE);
+        ConnOut o(conn, m_.args, SEND_PIECE);   // over args, text and result (Mem)
         return ok_ && emit(o) && o.flush();
     }
 
@@ -516,26 +501,217 @@ bool appendAssistant(Mem &m, const Reply &rp) {
     return ok && o.str("}\n") && o.flush();
 }
 
-bool appendTool(Mem &m, const char *callId, const char *result, size_t n) {
+// a fixed buffer as an Out: false (nothing put) when it does not fit
+struct Into : Out {
+    char *p;
+    size_t cap, n = 0;
+    Into(char *b, size_t c) : p(b), cap(c) {}
+    bool put(const char *s, size_t k) override {
+        if (n + k > cap) return false;
+        memcpy(p + n, s, k);
+        n += k;
+        return true;
+    }
+};
+
+// a result on the card (RESULT_FILE), escaped as a JSON string's inside as it is read (D68): whole
+// characters, as many as fit each piece
+struct EscFile : fs::Source {
+    const char *path;
+    uint32_t len, off = 0;
+    char raw[192];
+    fs::Result r;
+    EscFile(const char *p, uint32_t n) : path(p), len(n) {}
+    int next(char *buf, int cap) override {
+        if (off >= len) return 0;
+        uint32_t want = len - off < sizeof raw ? len - off : (uint32_t)sizeof raw;
+        int k = fs::readAt(sysId(), path, off, raw, (int)want, r);
+        if (k <= 0) return -1;
+        Into o(buf, (size_t)cap);
+        int i = 0;
+        while (i < k) {
+            unsigned char c = (unsigned char)raw[i];
+            int need = c < 0x80 ? 1 : c >= 0xC2 && c <= 0xDF ? 2 : c >= 0xE0 && c <= 0xEF ? 3 : c >= 0xF0 && c <= 0xF4 ? 4 : 1;
+            if (i + need > k && off + (uint32_t)k < len) break;   // cut by this piece: the next one has it whole
+            if (i + need > k) need = k - i;
+            char t[24];
+            Into e(t, sizeof t);
+            esc(e, raw + i, (size_t)need);
+            if (!o.put(t, e.n)) break;
+            i += need;
+        }
+        if (!i) return -1;
+        off += (uint32_t)i;
+        return (int)o.n;
+    }
+    const char *error() const override { return "the result (on the card) could not be read back"; }
+};
+
+constexpr const char *INCOMPLETE = "ERR incomplete: 结果不完整（没能完整写进对话记录）";
+
+// the tool's result, from the card into the window in one append (a failure leaves the window as it
+// was, D68); failing that, the call is answered "incomplete" (the model needs a result for each call)
+bool appendTool(Mem &m, const char *callId, size_t n) {
+    char head[128];
+    Into h(head, sizeof head);
+    if (h.str("{\"role\":\"tool\",\"tool_call_id\":\"") && esc(h, callId) && h.str("\",\"content\":\"")) {
+        fs::BytesSource a(head, h.n), z("\"}\n", 3);
+        EscFile body(RESULT_FILE, (uint32_t)n);
+        fs::Source *parts[] = {&a, &body, &z};
+        fs::ConcatSource all(parts, 3);
+        fs::Result r = fs::appendFrom(sysId(), WINDOW, all);
+        if (r.ok()) return true;
+        logs::put(logs::ERR, "agent: a result was not added to the window (%s); said incomplete", r.why);
+    }
     WindowOut o(m.out, sizeof m.out);
-    return o.str("{\"role\":\"tool\",\"tool_call_id\":\"") && esc(o, callId) && o.str("\",\"content\":\"") && esc(o, result, n) &&
+    return o.str("{\"role\":\"tool\",\"tool_call_id\":\"") && esc(o, callId) && o.str("\",\"content\":\"") && esc(o, INCOMPLETE) &&
            o.str("\"}\n") && o.flush();
+}
+
+// The window after a reply's calls were cut short (OPEN_MARK still there: a power cut, a crash): a
+// half line at its end is cut, and the last reply's calls that have no result are answered
+// "incomplete"; otherwise every request after it would be refused (D68)
+void mendWindow(Mem &m) {
+    fs::Result r;
+    if (fs::size(sysId(), OPEN_MARK, r) < 0) return;
+    long size = fs::size(sysId(), WINDOW, r);
+    if (size > 0) {
+        uint32_t end = (uint32_t)size;   // 1. back to the last newline
+        bool found = false;
+        while (end && !found) {
+            uint32_t from = end > sizeof m.io ? end - (uint32_t)sizeof m.io : 0;
+            int k = fs::readAt(sysId(), WINDOW, from, m.io, (int)(end - from), r);
+            if (k <= 0) break;
+            for (int i = k - 1; i >= 0 && !found; --i)
+                if (m.io[i] == '\n') end = from + (uint32_t)i + 1, found = true;
+            if (!found) end = from;
+        }
+        if (end != (uint32_t)size) {   // the window's first end bytes, through a temp file (no truncate)
+            struct First : fs::Source {
+                fs::FileSource src{sysId(), WINDOW};
+                uint32_t left;
+                explicit First(uint32_t n) : left(n) {}
+                int next(char *buf, int cap) override {
+                    if (!left) return 0;
+                    int k = src.next(buf, (uint32_t)cap < left ? cap : (int)left);
+                    if (k > 0) left -= (uint32_t)k;
+                    return k;
+                }
+                const char *error() const override { return src.error(); }
+            } src(end);
+            fs::Result w = fs::writeFrom(sysId(), WINDOW, src, end);
+            logs::put(logs::ERR, "agent: the window ended in a half line: cut %ld -> %u bytes (%s)", size, (unsigned)end, fs::errName(w.err));
+            size = end;
+        }
+        // 2. the last reply's calls, and the results after it
+        char ids[MAX_CALLS][64], id[64];
+        bool done[MAX_CALLS] = {};
+        int nid = 0, idn = 0, pi = 0;
+        char lb[20];
+        int lbn = 0;
+        char mode = 0;   // 'a' a reply's line, 't' a result's, 0 other; 'u' line start not read yet
+        bool atStart = true, inId = false;
+        const char *pat = "";
+        for (uint32_t off = 0; off < (uint32_t)size;) {
+            int k = fs::readAt(sysId(), WINDOW, off, m.io, (int)sizeof m.io, r);
+            if (k <= 0) break;
+            off += (uint32_t)k;
+            for (int i = 0; i < k; ++i) {
+                char c = m.io[i];
+                if (c == '\n') {
+                    atStart = true, lbn = 0, mode = 0, inId = false, pi = 0;
+                    continue;
+                }
+                if (atStart) {   // the line's role, from its first bytes
+                    lb[lbn++] = c;
+                    if (lbn < (int)sizeof lb) continue;
+                    atStart = false;
+                    static const char A[] = "{\"role\":\"assistant\"", T[] = "{\"role\":\"tool\"";
+                    static_assert(sizeof A - 1 <= sizeof lb && sizeof T - 1 <= sizeof lb, "the role is in the line's start");
+                    if (!memcmp(lb, A, sizeof A - 1)) mode = 'a', nid = 0, pat = "{\"id\":\"", memset(done, 0, sizeof done);
+                    else if (!memcmp(lb, T, sizeof T - 1)) mode = 't', pat = "\"tool_call_id\":\"";
+                    else mode = 0;
+                    continue;   // the pattern is past the role
+                }
+                if (!mode) continue;
+                if (inId) {
+                    if (c != '"') {
+                        if (idn < (int)sizeof id - 1) id[idn++] = c;
+                        continue;
+                    }
+                    id[idn] = 0, inId = false;
+                    if (mode == 'a' && nid < MAX_CALLS) snprintf(ids[nid++], sizeof ids[0], "%s", id);
+                    else if (mode == 't')
+                        for (int j = 0; j < nid; ++j)
+                            if (!strcmp(ids[j], id)) done[j] = true;
+                    continue;
+                }
+                if (c == pat[pi]) {
+                    if (!pat[++pi]) inId = true, idn = 0, pi = 0;
+                } else
+                    pi = c == pat[0] ? 1 : 0;
+            }
+        }
+        for (int j = 0; j < nid; ++j)
+            if (!done[j]) {
+                WindowOut o(m.out, sizeof m.out);
+                bool ok = o.str("{\"role\":\"tool\",\"tool_call_id\":\"") && esc(o, ids[j]) && o.str("\",\"content\":\"") &&
+                          esc(o, "ERR incomplete: 结果不完整（上一轮中途断了，这一步没有结果）") && o.str("\"}\n") && o.flush();
+                logs::put(logs::ERR, "agent: a call left without a result answered incomplete (%s)", ok ? "written" : "not written");
+            }
+    }
+    fs::remove(sysId(), OPEN_MARK);
 }
 
 // ---------------------------------------------------------------- the four operations
 
-// collects an operation's result, up to RESULT_MAX (the rest counted, not kept)
+// collects an operation's result (D68): onto the card (RESULT_FILE) up to RESULT_MAX, the rest counted
+// and said; in memory only its start (RESULT_HEAD bytes), its status line (the last one starting OK or
+// ERR, wherever it is, the part not kept too) and whether a line started "TEST " (a test run's report)
 struct Collect : cmd::Out, fs::Sink {
-    char *buf;
-    size_t n = 0, dropped = 0;
-    explicit Collect(char *b) : buf(b) { buf[0] = 0; }
+    char *head;
+    size_t n = 0, dropped = 0, headN = 0;
+    char status[160] = "";
+    bool sawTest = false, bad = false;
+    char cur[160];   // the line going by: its start
+    size_t curN = 0;
+    bool full = false;
+    char *stage;   // on its way to the card: the turn's out buffer, free while a tool runs (G-14)
+    static constexpr size_t STAGE = 256;
+    size_t sn = 0;
+    Collect(char *h, char *st) : head(h), stage(st) {
+        head[0] = 0;
+        bad = !fs::write(sysId(), RESULT_FILE, "", 0).ok();
+    }
+    void flushStage() {
+        if (sn && !bad) bad = !fs::append(sysId(), RESULT_FILE, stage, sn).ok();
+        sn = 0;
+    }
+    void endLine() {
+        cur[curN] = 0;
+        if (!strncmp(cur, "OK", 2) || !strncmp(cur, "ERR", 3)) snprintf(status, sizeof status, "%s", cur);
+        if (!strncmp(cur, "TEST ", 5)) sawTest = true;
+        curN = 0;
+    }
     void add(const char *s, size_t k) {
-        size_t room = RESULT_MAX - n;
-        size_t m = k < room ? k : room;
-        memcpy(buf + n, s, m);
+        for (size_t i = 0; i < k; ++i) {   // the lines, all of them (the status may be past what is kept)
+            if (s[i] == '\n') endLine();
+            else if (curN < sizeof cur - 1) cur[curN++] = s[i];
+        }
+        size_t m = full || n >= RESULT_MAX ? 0 : k;
+        if (n >= RESULT_MAX) full = true;
+        else if (n + m > RESULT_MAX) m = utf8Whole(s, RESULT_MAX - n), full = true;   // whole characters kept
+        if (headN < RESULT_HEAD) {
+            size_t h = m < RESULT_HEAD - headN ? m : RESULT_HEAD - headN;
+            memcpy(head + headN, s, h), headN += h, head[headN] = 0;
+        }
+        for (size_t i = 0; i < m;) {
+            size_t c = m - i < STAGE - sn ? m - i : STAGE - sn;
+            memcpy(stage + sn, s + i, c), sn += c, i += c;
+            if (sn == STAGE) flushStage();
+        }
         n += m;
         dropped += k - m;
-        buf[n] = 0;
     }
     void line(const char *s) override {
         add(s, strlen(s));
@@ -550,11 +726,18 @@ struct Collect : cmd::Out, fs::Sink {
         snprintf(l, sizeof l, "ERR %s: %s", fs::errName(r.err), r.why);
         line(l);
     }
-    size_t finish() {   // the length to keep, with a note when something was dropped
-        if (dropped) {
-            n = utf8Whole(buf, n > RESULT_MAX - 96 ? RESULT_MAX - 96 : n);
-            n += (size_t)snprintf(buf + n, RESULT_MAX + 1 - n, "\n[result cut: %u more bytes not shown]", (unsigned)dropped);
+    bool ok() const { return !status[0] ? true : !strncmp(status, "OK", 2); }
+    size_t finish() {   // the length on the card, with a note when something was dropped; the last line counted
+        if (curN) endLine();
+        if (dropped) {   // said after what is kept (past RESULT_MAX by its own length)
+            char t[64];
+            int k = snprintf(t, sizeof t, "\n[result cut: %u more bytes not shown]", (unsigned)dropped);
+            dropped = 0;
+            flushStage();
+            if (!bad) bad = !fs::append(sysId(), RESULT_FILE, t, (size_t)k).ok();
+            n += (size_t)k;
         }
+        flushStage();
         return n;
     }
 };
@@ -631,35 +814,18 @@ int firstLines(const char *s, size_t n, int k, int cap) {
         if (s[i] == '\n' && ++l == k) break;
     return (int)utf8Whole(s, i < (size_t)cap ? i : (size_t)cap);
 }
-// a command's result: its status line (the last one starting OK or ERR) into out; true when OK
-bool statusOf(const char *r, size_t n, char *out, int cap) {
-    out[0] = 0;
-    const char *best = nullptr;
-    for (const char *p = r; p < r + n;) {
-        const char *e = (const char *)memchr(p, '\n', (size_t)(r + n - p));
-        if (!e) e = r + n;
-        if (!strncmp(p, "OK", 2) || !strncmp(p, "ERR", 3)) best = p;
-        p = e + 1;
-    }
-    if (!best) return snprintf(out, cap, "%s", n ? "(no status)" : ""), true;
-    const char *e = (const char *)memchr(best, '\n', (size_t)(r + n - best));
-    int k = (int)((e ? e : r + n) - best);
-    k = (int)utf8Whole(best, (size_t)(k < cap - 1 ? k : cap - 1));
-    snprintf(out, cap, "%.*s", k, best);
-    return !strncmp(best, "OK", 2);
-}
-void noteCmd(const char *line, const char *result, size_t n) {
-    char status[160];
-    bool ok = statusOf(result, n, status, sizeof status);
-    tr::add(tr::CMD, line, status, ok ? "1" : "0");
+void noteCmd(const char *line, const Collect &res) {
+    const char *status = res.status[0] ? res.status : res.n ? "(no status)" : "";
+    tr::add(tr::CMD, line, status, res.ok() ? "1" : "0");
 }
 // a test run (run <cart> --ticks): the runner adds its own entry (game/cart/chatlog)
-bool testRun(const char *cmdl, const char *result) {
-    return !strncmp(cmdl, "run ", 4) && strstr(cmdl, "--ticks") && (strstr(result, "TEST ") || strstr(result, "ERR failed") || strstr(result, "ERR assert"));
+bool testRun(const char *cmdl, const Collect &res) {
+    return !strncmp(cmdl, "run ", 4) && strstr(cmdl, "--ticks") &&
+           (res.sawTest || !strncmp(res.status, "ERR failed", 10) || !strncmp(res.status, "ERR assert", 10));
 }
 // a look that saw something: the command adds its own entry, what she saw (D145)
-bool lookSeen(const char *cmdl, const char *result) {
-    return !strncmp(cmdl, "look", 4) && (cmdl[4] == ' ' || !cmdl[4]) && strstr(result, "\nOK look ");
+bool lookSeen(const char *cmdl, const Collect &res) {
+    return !strncmp(cmdl, "look", 4) && (cmdl[4] == ' ' || !cmdl[4]) && !strncmp(res.status, "OK look ", 8) && res.headN > strlen(res.status);
 }
 
 // a call that changes and runs nothing (D106): reading a file, or a command that only looks
@@ -689,8 +855,28 @@ struct SpoolSource : fs::Source {
     const char *error() const override { return "the content (spooled on the card) could not be read back"; }
 };
 
-size_t runTool(Mem &m, const ToolCall &c, char *args, bool argsCut, const char *lostWhy, const char *spoolFile) {
-    Collect res(m.result);
+// the first bytes of a spooled text, whole characters (what the transcript shows of it)
+size_t spoolHead(const char *path, char *out, int cap) {
+    fs::Result r;
+    int k = fs::readAt(sysId(), path, 0, out, cap - 1, r);
+    size_t n = k > 0 ? text::whole(out, (size_t)k) : 0;
+    out[n] = 0;
+    return n;
+}
+int spoolLines(const char *path, uint32_t len, char *buf, int cap) {   // lines in a spooled text
+    if (!len) return 0;
+    int k = 1;
+    fs::Result r;
+    for (uint32_t off = 0; off + 1 < len;) {
+        int n = fs::readAt(sysId(), path, off, buf, cap, r);
+        if (n <= 0) break;
+        for (int i = 0; i < n && off + (uint32_t)i + 1 < len; ++i) k += buf[i] == '\n';
+        off += (uint32_t)n;
+    }
+    return k;
+}
+
+size_t runTool(Mem &m, Collect &res, const ToolCall &c, char *args, bool argsCut, const char *lostWhy, const char *spoolFile) {
     const char *name = c.name;
     setState("tool", name);
     st.tools++;
@@ -781,23 +967,36 @@ size_t runTool(Mem &m, const ToolCall &c, char *args, bool argsCut, const char *
         }
     } else if (!strcmp(name, "edit")) {
         if (!a.path || !a.oldT || !a.newT) return res.line("ERR usage: edit needs path, old and new"), res.finish();
-        fs::Result r = fs::edit(id, a.path, a.oldT, a.oldN, a.newT, a.newN);
+        // the old and new texts in their files, any length (D68): the reply spools them; one given in
+        // the arguments goes there first
+        char po[56], pn[56];
+        snprintf(po, sizeof po, "%so", spoolFile), snprintf(pn, sizeof pn, "%sn", spoolFile);
+        const uint32_t on = c.oldSpooled ? c.oldLen : (uint32_t)a.oldN, nn = c.newSpooled ? c.newLen : (uint32_t)a.newN;
+        fs::Result r;
+        if (!c.oldSpooled) r = fs::write(sysId(), po, a.oldT, a.oldN);
+        if (r.ok() && !c.newSpooled) r = fs::write(sysId(), pn, a.newT, a.newN);
+        if (r.ok()) r = fs::editFrom(id, a.path, po, on, pn, nn);
         if (!r.ok()) res.err(r);
         else {
             char t[64];
             snprintf(t, sizeof t, "OK line=%d bytes=%u", r.line, (unsigned)r.bytes);
             res.line(t);
-            char ln[12], on[12], nn[12];
+            char ln[12], ol[12], nl[12];
             snprintf(ln, sizeof ln, "%d", r.line);
-            snprintf(on, sizeof on, "%d", countLines(a.oldT, a.oldN)), snprintf(nn, sizeof nn, "%d", countLines(a.newT, a.newN));
+            snprintf(ol, sizeof ol, "%d", spoolLines(po, on, m.io, sizeof m.io)), snprintf(nl, sizeof nl, "%d", spoolLines(pn, nn, m.io, sizeof m.io));
+            // the texts' starts for the transcript, in the turn's two line buffers (not the stack: G-14)
+            static_assert(sizeof m.io > 480 && sizeof m.line > 480, "a diff's start fits");
+            char *oh = m.io, *nh = m.line;   // (m.out holds the result on its way to the card)
+            size_t ohn = spoolHead(po, oh, 481), nhn = spoolHead(pn, nh, 481);
             tr::Field f[] = {{a.path, -1},
                              {ln, -1},
-                             {a.oldT, firstLines(a.oldT, a.oldN, tr::DIFF_LINES, 480)},
-                             {a.newT, firstLines(a.newT, a.newN, tr::DIFF_LINES, 480)},
-                             {on, -1},
-                             {nn, -1}};
+                             {oh, firstLines(oh, ohn, tr::DIFF_LINES, 480)},
+                             {nh, firstLines(nh, nhn, tr::DIFF_LINES, 480)},
+                             {ol, -1},
+                             {nl, -1}};
             tr::add(tr::EDIT, f, 6);
         }
+        fs::remove(sysId(), po), fs::remove(sysId(), pn);
     } else if (!strcmp(name, "ask")) {   // S1: she stops and asks; the round ends after this call's batch
         if (!a.question || !*a.question) return res.line("ERR usage: ask needs question"), res.finish();
         if (!text::copy(askText, sizeof askText, a.question)) {
@@ -847,14 +1046,33 @@ size_t runTool(Mem &m, const ToolCall &c, char *args, bool argsCut, const char *
     // the transcript: commands (and what failed) here; reads, writes and edits that worked above
     bool fileOp = !strcmp(name, "read") || !strcmp(name, "write") || !strcmp(name, "edit");
     if (a.command && !fileOp) {
-        if (!testRun(a.command, m.result) && !lookSeen(a.command, m.result)) noteCmd(a.command, m.result, n);
-    } else if (fileOp && !strncmp(m.result, "ERR", 3)) {
+        if (!testRun(a.command, res) && !lookSeen(a.command, res)) noteCmd(a.command, res);
+    } else if (fileOp && !strncmp(res.head, "ERR", 3)) {
         char l[140];
         snprintf(l, sizeof l, "%s %s", name, a.path ? a.path : "");
-        noteCmd(l, m.result, n);
+        noteCmd(l, res);
     } else if (!fileOp)
-        noteCmd(name, m.result, n);
+        noteCmd(name, res);
     return n;
+}
+
+// the cartridge's outline after the result (D127), when it fits what a result keeps; else where it is
+void addOutline(Collect &res, const char *cart) {
+    char path[fs::PATH_LEN], h[160];
+    snprintf(path, sizeof path, "/carts/%s/outline.md", cart);
+    const fs::Id sys{fs::Who::System, nullptr};
+    fs::Result r;
+    long size = fs::size(sys, path, r);
+    if (size < 0) return;   // no outline: nothing to give
+    int k = snprintf(h, sizeof h, "\n[大纲 %s（这一轮第一次改这张卡带，给你看一次）]\n", path);
+    if (res.n + (size_t)k + (size_t)size + 2 > RESULT_MAX) {
+        k = snprintf(h, sizeof h, "\n[大纲 %s 放不下这里：read 它]", path);
+        res.add(h, (size_t)k);
+    } else {
+        res.add(h, (size_t)k);
+        fs::read(sys, path, 1, 1 << 30, res);
+    }
+    res.finish();
 }
 
 // ---------------------------------------------------------------- one request
@@ -1056,7 +1274,7 @@ void answerOnce(const char *question, bool again) {
     st.work = 0;
     st.heapMin = -1;
     Arena &arena = mem::arena(mem::TURN);
-    bool held = mem::take(mem::TURN);   // carved at boot (D60): there unless the boot could not carve it
+    bool held = mem::has(mem::TURN);   // carved at boot (D60): there unless the boot could not carve it
     if (held) arena.reset();
     Mem *m = held ? static_cast<Mem *>(arena.alloc(sizeof(Mem))) : nullptr;
     bool out = false;
@@ -1073,6 +1291,7 @@ void answerOnce(const char *question, bool again) {
         if (!again) logs::put(logs::ERR, "agent: %s", why);
     } else {
         offlineWaiting = false;   // online: the kept question is this one now
+        mendWindow(*m);   // a round cut short before (D68)
         trimWindow(*m);
         fs::Result pr;
         bool custom = fs::size(sysId(), PROMPT_FILE, pr) > 0;
@@ -1095,8 +1314,8 @@ void answerOnce(const char *question, bool again) {
         const char *asked = question;
         char ctx[160];
         if (contextFn) {
-            if (contextFn(ctx, sizeof ctx) && text::format(m->result, RESULT_MAX, "[%s]\n%s", ctx, question)) asked = m->result;
-        } else if (text::format(m->result, RESULT_MAX, "[任务状态] %s%s%s%s 自主=%s\n%s", task.found ? "卡带=" : "还没有任务笔记（/agent/task.md）",
+            if (contextFn(ctx, sizeof ctx) && text::format(m->result, sizeof m->result, "[%s]\n%s", ctx, question)) asked = m->result;
+        } else if (text::format(m->result, sizeof m->result, "[任务状态] %s%s%s%s 自主=%s\n%s", task.found ? "卡带=" : "还没有任务笔记（/agent/task.md）",
                          task.cart, task.found && task.stage[0] ? " 阶段=" : "", task.stage, paceName(task.pace), question))
             asked = m->result;
         else
@@ -1159,6 +1378,7 @@ void answerOnce(const char *question, bool again) {
                 snprintf(st.last, sizeof st.last, "%.47s", stopping ? "stopped" : why);
                 break;
             }
+            if (rp.ncalls) fs::write(sysId(), OPEN_MARK, "", 0);   // until each call has its result (D68)
             appendAssistant(*m, rp);
             tr::setStep(st.round);
             if (rp.keepLen) {   // her reasoning for this step (thinking on)
@@ -1206,20 +1426,26 @@ void answerOnce(const char *question, bool again) {
             testPassed = false;
             for (int i = 0; i < rp.ncalls; ++i) {
                 size_t n;
-                if (stopping) n = (size_t)snprintf(m->result, RESULT_MAX, "ERR stopped: a person stopped the task before this ran");
-                else {
-                    char sp[48];
-                    rp.spoolPath(i, sp, sizeof sp);
-                    n = runTool(*m, rp.calls[i], rp.args(i), rp.argsCut, rp.lost, sp), worked |= !lastLooked;
-                    if (rp.calls[i].spooled) fs::remove(sysId(), sp);
+                Collect res(m->result, m->out);
+                char sp[48];
+                rp.spoolPath(i, sp, sizeof sp);
+                if (stopping) res.line("ERR stopped: a person stopped the task before this ran"), n = res.finish();
+                else n = runTool(*m, res, rp.calls[i], rp.args(i), rp.argsCut, rp.lost, sp), worked |= !lastLooked;
+                if (rp.calls[i].spooled) fs::remove(sysId(), sp);
+                if (rp.calls[i].oldSpooled || rp.calls[i].newSpooled) {   // an edit not run (stopped, cut): its texts go too
+                    char t[56];
+                    snprintf(t, sizeof t, "%so", sp), fs::remove(sysId(), t);
+                    snprintf(t, sizeof t, "%sn", sp), fs::remove(sysId(), t);
                 }
                 if (!stopping && changedCart[0] && strcmp(outlineFor, changedCart)) {   // D127: once a question
                     text::copy(outlineFor, sizeof outlineFor, changedCart);
-                    n += addOutline(m->result + n, RESULT_MAX - n, changedCart);
+                    addOutline(res, changedCart);
+                    n = res.n;
                 }
-                appendTool(*m, rp.calls[i].id, m->result, n);
-                if (!stopping) watchErrors(m->result, n);
+                appendTool(*m, rp.calls[i].id, n);
+                if (!stopping) watchErrors(res.status, res.ok());
             }
+            fs::remove(sysId(), OPEN_MARK);   // every call has its result (D68)
             if (worked) st.work++;
             if (personAsked) {   // S1: her question ends the round; their answer is the next message
                 helpReply = true;
@@ -1240,10 +1466,11 @@ void answerOnce(const char *question, bool again) {
                 if (changedCart[0] && !repairGiven && !stopping) {
                     char line[48];
                     snprintf(line, sizeof line, "run %s --ticks 30", changedCart);   // a short test: check does not compile the Lua
-                    Collect res(m->result);
+                    Collect res(m->result, m->out);
                     cmd::run(line, agentId(), res);
-                    size_t n = res.finish();
-                    if (!statusOf(m->result, n, status, sizeof status)) {
+                    res.finish();
+                    snprintf(status, sizeof status, "%s", res.status);
+                    if (!res.ok()) {
                         repairGiven = true;
                         st.work = budget - REPAIR_STEPS;
                         char note[480];

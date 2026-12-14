@@ -24,64 +24,25 @@ namespace fy::nb::worker {
 
 namespace {
 
-// ---- the work region (mem::WORK), taken from the heap while an entry is organised (D59), and the
-// reading text (mem::READ), carved at boot (docs/11)
-// Requests are sent as they are put together (helper.cpp), so none is held here. The words of the
-// entry being organised are read while its request is sent; the model's reply then lands over them
-// (the items point into it until they are written). A piece's reply lands there too.
-constexpr int TEXT = 12 * 1024;       // the words, then the reply
-constexpr int WORDS = 6 * 1024;       // the words of the entry being organised (about 5 minutes said)
-constexpr int SCRATCH = book::SCRATCH;   // the notebook's (recents, the log, a note); an error reply; a piece's audio
+// ---- the work region (mem::WORK) and the reading text (mem::READ), carved at boot (D60, docs/11)
+// Requests are sent as they are put together (helper.cpp), so none is held here. The words of an
+// entry stay in its file on the card: the request, her hand-off and the log read them in pieces (D60).
+// The model's reply lands in text (the items point into it until they are written); a piece's reply
+// lands there too, its audio at text's end.
+constexpr int TEXT = 12 * 1024;          // the model's reply (10 minutes said: about 10.8 KB)
+constexpr int SCRATCH = book::SCRATCH;   // the notebook's (the index read backwards, the log line); an error reply; the words in pieces
 constexpr int READER = (int)mem::READ_BYTES;
-static_assert(WORDS <= TEXT, "the words fit where the reply lands");
-// four pieces taken from the heap one by one, the largest first (D59): the heap, with Wi-Fi up, has
-// room for them but seldom 27 KB in one piece
 struct Block {
-    char *text;
-    char *scratch;
-    Recent *rec;
-    Items *items;
+    char text[TEXT];
+    char scratch[SCRATCH];
+    Recents rec;
+    Items items;
 };
-constexpr uint32_t WORK_NEED = TEXT + SCRATCH + sizeof(Recent) * MAX_RECENT + sizeof(Items);
-static_assert(WORK_NEED <= mem::WORK_BYTES, "the inbox work fits its budget");
-Block work{};
+static_assert(sizeof(Block) <= mem::WORK_BYTES, "the inbox work fits its region");
+static_assert(helper::AUDIO < TEXT / 4, "a piece's audio at the end of text leaves room for its reply");
 Block *blk = nullptr;
 char *reader = nullptr;
-bool ready = false;   // begun: the reading text is there and the inbox counted
-
-// the work region held while a job uses it (the feiyu task only: a round, nb note, a search; nb note
-// and a search run inside her turn, so they nest)
-int depth = 0;
-void freeWork() {
-    void *p[] = {work.text, work.scratch, work.rec, work.items};
-    for (void *q : p)
-        if (q) hal::freeRegion(q);
-    work = Block{};
-}
-bool hold() {
-    if (depth++) return true;
-    work.text = static_cast<char *>(hal::allocRegion(TEXT));
-    work.scratch = static_cast<char *>(hal::allocRegion(SCRATCH));
-    work.rec = static_cast<Recent *>(hal::allocRegion(sizeof(Recent) * MAX_RECENT));
-    void *it = hal::allocRegion(sizeof(Items));
-    work.items = it ? new (it) Items() : nullptr;
-    if (!work.text || !work.scratch || !work.rec || !work.items) return freeWork(), depth = 0, false;
-    blk = &work;
-    mem::report(mem::WORK, WORK_NEED);
-    return true;
-}
-void release() {
-    if (--depth) return;
-    blk = nullptr;
-    freeWork();
-    mem::report(mem::WORK, 0);
-}
-struct Hold {
-    bool ok = hold();
-    ~Hold() {
-        if (ok) release();
-    }
-};
+bool ready = false;   // begun: the regions are there and the inbox counted
 
 std::atomic<bool> queued{false}, running{false}, waiting{false};
 uint32_t lastTry = 0;
@@ -123,7 +84,7 @@ Step recognise(inbox::Entry &e) {
         setAct(Phase::Hear, tr("转写 #%d 第 %d/%d 段", "Hearing #%d part %d/%d"), e.seq, k + 1, e.segs);
         char pcm[48];
         inbox::segPath(e.seq, k, "pcm", pcm, sizeof pcm);
-        helper::Work w{blk->scratch, SCRATCH, blk->text, TEXT};
+        helper::Work w{blk->text + TEXT - helper::AUDIO, helper::AUDIO, blk->text, TEXT - helper::AUDIO};
         const char *out;
         int len;
         helper::Got g = helper::transcribe(pcm, w, out, len, why, sizeof why);
@@ -139,31 +100,55 @@ Step recognise(inbox::Entry &e) {
     return NEXT;
 }
 
-// the pieces' words joined into the entry's words file (once)
+// the pieces' words, one after another, read from their files as they are written (D60)
+struct Pieces : fs::Source {
+    int seq, n, k = 0;
+    uint32_t at = 0;
+    char p[48], why[96] = "";
+    Pieces(int s, int count) : seq(s), n(count) {}
+    int next(char *buf, int cap) override {
+        while (k < n) {
+            inbox::segPath(seq, k, "txt", p, sizeof p);
+            fs::Result r;
+            int got = fs::readAt(sysId(), p, at, buf, cap, r);
+            if (got < 0) return snprintf(why, sizeof why, "%s: %s", p, r.why), -1;
+            if (got) return at += (uint32_t)got, got;
+            ++k, at = 0;
+        }
+        return 0;
+    }
+    const char *error() const override { return why; }
+};
+
+void wordsPath(const inbox::Entry &e, char *p, int cap) { inbox::path(e.seq, "text", p, cap); }
+
+// the pieces' words joined into the entry's words file (once); no length limit (D60)
 bool join(inbox::Entry &e, char *why, int cap, bool &silent) {
     char p[48];
     silent = false;
-    inbox::path(e.seq, "text", p, sizeof p);
+    wordsPath(e, p, sizeof p);
     fs::Result r;
     if (fs::size(sysId(), p, r) >= 0) return true;
-    int n = 0;
+    long n = 0;
     for (int k = 0; k < e.segs; ++k) {
         char sp[48];
-        int got;
         inbox::segPath(e.seq, k, "txt", sp, sizeof sp);
-        if (!inbox::readAll(sp, blk->text + n, WORDS - n, got)) return snprintf(why, cap, "the words are over %d bytes", WORDS - 1), false;
-        n += got;
+        long s = fs::size(sysId(), sp, r);
+        if (s < 0) return snprintf(why, cap, "%s: %s", sp, r.why), false;
+        n += s;
     }
     if (!n) return silent = true, true;
-    return fs::write(sysId(), p, blk->text, (size_t)n).ok() || (snprintf(why, cap, "could not write %s", p), false);
+    Pieces src(e.seq, e.segs);
+    r = fs::writeFrom(sysId(), p, src, (size_t)n);
+    return r.ok() || (snprintf(why, cap, "%s: %s", p, r.why), false);
 }
 
-bool words(const inbox::Entry &e, char *why, int cap) {
-    char p[48];
-    int n;
-    inbox::path(e.seq, "text", p, sizeof p);
-    if (inbox::readAll(p, blk->text, WORDS, n)) return true;
-    return snprintf(why, cap, "the words are missing or over %d bytes", WORDS - 1), false;
+// the words file is there (they are read from it in pieces where they are used)
+bool words(const inbox::Entry &e, char *p, int pcap, char *why, int cap) {
+    wordsPath(e, p, pcap);
+    fs::Result r;
+    if (fs::size(sysId(), p, r) >= 0) return true;
+    return snprintf(why, cap, "the words are missing: %s", p), false;
 }
 
 Step logIt(inbox::Entry &e);
@@ -184,11 +169,12 @@ Step toLog(inbox::Entry &e) {
         }
     }
     if (e.src == 'v' && e.state == inbox::ASR) {   // she decides what it is (D23): a note, or words to her
-        if (!words(e, why, sizeof why)) return snprintf(e.err, sizeof e.err, "%s", why), inbox::save(e), STOP;
+        char wp[48];
+        if (!words(e, wp, sizeof wp, why, sizeof why)) return snprintf(e.err, sizeof e.err, "%s", why), inbox::save(e), STOP;
         e.state = inbox::GIVE;
         inbox::save(e);
         changed();
-        if (talk::hand(e, blk->text)) {
+        if (talk::hand(e, wp)) {
             line("NB given seq=%d %s", e.seq, "to 肥鱼");
             return HERS;
         }
@@ -205,8 +191,9 @@ Step logIt(inbox::Entry &e) {
             if (!clock::now()) return setAct(Phase::Net, tr("等时间（联网后继续）", "Waiting for the time (Wi-Fi)")), STOP;
             e.at = clock::now();
         }
-        if (!words(e, why, sizeof why)) return snprintf(e.err, sizeof e.err, "%s", why), inbox::save(e), STOP;
-        if (!book::logWords(e, blk->text, e.at, blk->scratch, why, sizeof why)) return snprintf(e.err, sizeof e.err, "%s", why), inbox::save(e), STOP;
+        char wp[48];
+        if (!words(e, wp, sizeof wp, why, sizeof why)) return snprintf(e.err, sizeof e.err, "%s", why), inbox::save(e), STOP;
+        if (!book::logWords(e, wp, e.at, why, sizeof why)) return snprintf(e.err, sizeof e.err, "%s", why), inbox::save(e), STOP;
         e.logged = true;
         line("NB logged seq=%d %s", e.seq, e.block);
     }
@@ -220,17 +207,18 @@ Step organise(inbox::Entry &e) {
     char why[120] = "";
     if (!online(why, sizeof why)) return setAct(Phase::Net, tr("等网络", "Waiting for Wi-Fi")), STOP;
     setAct(Phase::Organise, tr("整理 #%d", "Organising #%d"), e.seq);
-    if (!words(e, why, sizeof why)) return snprintf(e.err, sizeof e.err, "%s", why), inbox::save(e), STOP;
+    char wp[48];
+    if (!words(e, wp, sizeof wp, why, sizeof why)) return snprintf(e.err, sizeof e.err, "%s", why), inbox::save(e), STOP;
     book::rollback(e.seq);   // what a cut attempt left
     Cats cats;
     book::ensure();
     book::cats(cats);
-    int nrec = book::recents(blk->rec, MAX_RECENT, blk->scratch);
+    book::recents(blk->rec, blk->scratch);
     char day[40];
     today(e.at, day, sizeof day);
     helper::Work w{blk->scratch, SCRATCH, blk->text, TEXT};
-    bool ok = helper::organize(blk->text, day, cats, blk->rec, nrec, w, *blk->items, why, sizeof why) == helper::OK;
-    if (ok) ok = book::apply(e, *blk->items, blk->rec, nrec, blk->scratch, why, sizeof why);
+    bool ok = helper::organize(wp, day, cats, blk->rec, w, blk->items, why, sizeof why) == helper::OK;
+    if (ok) ok = book::apply(e, blk->items, blk->rec, blk->scratch, why, sizeof why);
     if (!ok) {
         snprintf(e.err, sizeof e.err, "%s", why);
         if (++e.tries >= 3) e.state = inbox::FAIL;
@@ -257,15 +245,6 @@ void round(const char *) {
     }
     int seqs[64];
     int n = inbox::list(seqs, 64, false);
-    Hold h;
-    if (n && !h.ok) {   // no room in the heap now: the entries wait, tried again in 20 s (D59)
-        setAct(Phase::Net, tr("等内存", "Waiting for memory"));
-        waiting = true;
-        running = false;
-        changed();
-        return;
-    }
-    if (!h.ok) n = 0;
     // Heard first (docs/11 §3.2): every recording waiting goes to the recogniser before any entry goes
     // on to the model, so a round changes host once instead of twice an entry (each change: a new TLS
     // handshake). Where it stopped (no network, a failure), that entry and the ones after it wait.
@@ -316,8 +295,7 @@ void round(const char *) {
 // what she does with an entry (nb note / drop / retry), on the feiyu task, between rounds
 bool note(int seq, char *msg, int cap) {
     inbox::Entry e;
-    Hold h;
-    if (!h.ok) return snprintf(msg, cap, "%s", tr("内存不够，稍后再试", "No memory now; try again later")), false;
+    if (!ready) return snprintf(msg, cap, "收件箱还没准备好"), false;
     if (!inbox::load(seq, e)) return snprintf(msg, cap, "没有条目 %d", seq), false;
     if (e.state == inbox::DONE) return snprintf(msg, cap, "已经记过：%s", e.said), true;
     if (e.state == inbox::REC || (e.state == inbox::ASR && e.src == 'v')) return snprintf(msg, cap, "条目 %d 还没转写完", seq), false;
@@ -350,14 +328,15 @@ bool retry(int seq, char *msg, int cap) {
     return snprintf(msg, cap, "OK，后台会重新整理"), true;
 }
 
-// notes whose title, category or start hold any of the words (the latest MAX_RECENT), one a line
-int find(const char *q, char *out, int cap) {
-    Hold h;
-    if (!h.ok) return 0;
-    int nrec = book::recents(blk->rec, MAX_RECENT, blk->scratch), n = 0, hits = 0;
-    out[0] = 0;
-    for (int i = 0; i < nrec && hits < 10; ++i) {
-        const Recent &r = blk->rec[i];
+// notes whose title, category or start hold any of the words (the latest MAX_RECENT), a line each,
+// handed out as found (no buffer collects them)
+int find(const char *q, LineFn emit, void *ctx) {
+    if (!ready) return 0;
+    book::recents(blk->rec, blk->scratch);
+    int hits = 0;
+    for (int i = 0; i < blk->rec.n && hits < 10; ++i) {
+        Recent r;
+        if (!blk->rec.get(i, r)) continue;
         bool hit = false;
         char w[64];
         for (const char *p = q; *p && !hit;) {   // each word of q
@@ -368,8 +347,9 @@ int find(const char *q, char *out, int cap) {
             hit = k && (strstr(r.title, w) || strstr(r.cat, w) || strstr(r.head, w));
         }
         if (!hit) continue;
-        n += snprintf(out + n, cap - n, "笔记/%s/%s.md｜%s\n", r.cat, r.title, r.head);
-        if (n >= cap) break;
+        char l[CAT_BYTES + TITLE_BYTES + HEAD_BYTES + 32];
+        snprintf(l, sizeof l, "笔记/%s/%s.md｜%s", r.cat, r.title, r.head);
+        emit(ctx, l);
         hits++;
     }
     return hits;
@@ -377,15 +357,18 @@ int find(const char *q, char *out, int cap) {
 
 void begin() {
     reader = static_cast<char *>(mem::block(mem::READ));
-    if (!reader) {
-        consoleWrite("ERR nb: no memory for the reading text (mem regions)");
+    void *w = mem::block(mem::WORK);
+    if (!reader || !w) {
+        consoleWrite("ERR nb: no memory for the inbox work or the reading text (mem regions)");
         return;
     }
+    blk = new (w) Block();
     ready = true;
     mem::report(mem::READ, READER);
+    mem::report(mem::WORK, sizeof(Block));
     inbox::countBoot();
     char l[96];
-    snprintf(l, sizeof l, "NB ready boot=%u work=%u bytes", (unsigned)inbox::bootNo(), (unsigned)WORK_NEED);
+    snprintf(l, sizeof l, "NB ready boot=%u work=%u bytes", (unsigned)inbox::bootNo(), (unsigned)sizeof(Block));
     consoleWrite(l);
     kick();
 }
@@ -424,8 +407,9 @@ void say(const char *text, bool bad) {
     changed();
 }
 char *readerBuf(int &cap) {
-    cap = READER;
+    cap = (int)mem::READ_TEXT;
     return reader;
 }
+uint32_t *readerStarts() { return reinterpret_cast<uint32_t *>(reader + mem::READ_TEXT); }
 
 }  // namespace fy::nb::worker

@@ -62,6 +62,8 @@ Result write(const Id &id, const char *path, const char *data, size_t n);
 // sizeHint is what the low-battery rule (D38) weighs
 Result writeFrom(const Id &id, const char *path, Source &src, size_t sizeHint);
 Result edit(const Id &id, const char *path, const char *oldText, size_t oldLen, const char *newText, size_t newLen);
+// the same with the old and new texts in files (oldFile, newFile: paths of the file tree), any length (D68)
+Result editFrom(const Id &id, const char *path, const char *oldFile, uint32_t oldLen, const char *newFile, uint32_t newLen);
 Result list(const Id &id, const char *path, Sink &sink);   // one entry per line: "name size" or "name/"
 Result remove(const Id &id, const char *path);
 Result rename(const Id &id, const char *from, const char *to);   // a file, at once; the target must not exist
@@ -75,8 +77,47 @@ Result writeCut(const Id &id, const char *path, const char *data, size_t n, int 
 // (no temp file: like the logs, a cut loses at most the last append), and bytes read from an
 // offset. Same permissions as write / read. size: bytes, -1 when missing (r says why).
 Result append(const Id &id, const char *path, const char *data, size_t n);
+// what src produces, appended in one card operation; a failure part way leaves the file as it was (D60)
+Result appendFrom(const Id &id, const char *path, Source &src);
 int readAt(const Id &id, const char *path, uint32_t off, char *buf, int cap, Result &r);
 long size(const Id &id, const char *path, Result &r);
+
+// a card file's bytes as a Source, read in pieces while they are written elsewhere (D60: content on the
+// card is not read into memory first)
+class FileSource : public Source {
+public:
+    FileSource(const Id &id, const char *path) : id_(&id), path_(path) {}
+    int next(char *buf, int cap) override;
+    const char *error() const override { return why_; }
+    uint32_t read() const { return off_; }
+
+private:
+    const Id *id_;
+    const char *path_;
+    uint32_t off_ = 0;
+    char why_[112] = "";
+};
+// bytes in memory as a Source
+class BytesSource : public Source {
+public:
+    BytesSource(const char *d, size_t n) : d_(d), n_(n) {}
+    int next(char *buf, int cap) override;
+
+private:
+    const char *d_;
+    size_t n_, at_ = 0;
+};
+// several sources one after another
+class ConcatSource : public Source {
+public:
+    ConcatSource(Source *const *parts, int n) : parts_(parts), n_(n) {}
+    int next(char *buf, int cap) override;
+    const char *error() const override { return at_ < n_ ? parts_[at_]->error() : nullptr; }
+
+private:
+    Source *const *parts_;
+    int n_, at_ = 0;
+};
 
 bool onCard(const char *path);    // the path needs the card (the front task must hand it over)
 

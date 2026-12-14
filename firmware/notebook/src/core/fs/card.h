@@ -37,6 +37,8 @@ fs::Result readTo(const char *path, fs::LineWindow &w, uint32_t *more);   // mor
 // cut (tests, `sd cut`): 1 stops after step 1, 2 after step 2, as a power cut would
 fs::Result writeSafe(const char *path, Source &src, int cut = 0);
 fs::Result edit(const char *path, const char *oldText, size_t oldLen, const char *newText, size_t newLen);
+// the same with the old and new texts in files on the card (card paths), any length (D68)
+fs::Result editFrom(const char *path, const char *oldPath, uint32_t oldLen, const char *newPath, uint32_t newLen);
 fs::Result list(const char *path, fs::Sink &sink);
 fs::Result remove(const char *path);
 // The trash (D147): the file at path (when there is one, and not a folder) into the folder dir as
@@ -46,6 +48,9 @@ fs::Result remove(const char *path);
 fs::Result keep(const char *path, const char *dir, const char *flat, bool move, int perName, int total, char *kept, int cap);
 fs::Result rename(const char *from, const char *to);   // a file, at once (the target must not exist)
 fs::Result append(const char *path, const char *s, size_t n, uint32_t cap);   // past cap: path -> path.1 first
+// what src produces, appended in one go: opened once, closed once; a failure part way takes the file
+// back to its length before, so a retry never finds half of it (D60)
+fs::Result appendFrom(const char *path, Source &src);
 int readSmall(const char *path, char *out, int cap);   // a whole small file, NUL-terminated; -1 on failure
 // up to cap bytes from offset off; -1 when the file is missing or unreadable
 int readAt(const char *path, uint32_t off, char *out, int cap);

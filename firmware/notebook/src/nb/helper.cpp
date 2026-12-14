@@ -93,6 +93,7 @@ const char ASR_PREFIX[] =
     "\"}]},{\"role\":\"user\",\"content\":[{\"audio\":\"data:audio/wav;base64,";
 const char ASR_SUFFIX[] = "\"}]}]},\"parameters\":{\"asr_options\":{\"language\":\"zh\",\"enable_itn\":true}}}";
 constexpr int IN = 768, OUT = 1024;   // IN: a multiple of 3 (base64 of whole pieces)
+static_assert(IN + OUT <= AUDIO, "a piece and its base64 fit the caller's room");
 constexpr uint32_t RATE = 16000;
 
 int b64(const uint8_t *in, int n, char *out) {
@@ -247,8 +248,7 @@ Built<F> built(F f) { return Built<F>(f); }
 // the model's items, as walk() hands their fields over: "items.2.todos.0.date"
 struct Parse {
     Items *out;
-    const Recent *rec;
-    int nrec;
+    const Recents *rec;
     int maxItem = -1;
     bool tooMany = false;
     Str to[MAX_ITEMS];
@@ -335,9 +335,10 @@ void tidy(Str &s) {
     s.p = p + lead, s.n = w - lead;
 }
 
-int recentOf(const Str &title, const Recent *rec, int nrec) {
-    for (int i = 0; i < nrec; ++i)
-        if (same(title, rec[i].title)) return i;
+int recentOf(const Str &title, const Recents &rec) {   // the newest with that title (by its name's hash, D60)
+    uint32_t h = nameHash(title.p, title.n);
+    for (int i = 0; i < rec.n; ++i)
+        if (rec.at[i].title == h) return i;
     return -1;
 }
 
@@ -353,12 +354,20 @@ const char SEARCH_URL[] = "https://api.deepseek.com/v1/tools/search";
 
 struct Hits : net::Sink {
     json::Stream js;
-    char *o;
-    int cap, n = 0, count = 0, at = -1, field = 0;   // field: bytes of the field being written
-    bool fresh = true;                                // the next piece starts a field
+    LineFn emit;
+    void *ctx;
+    char o[512];   // the result being read: handed out when the next one starts (no buffer for all of them)
+    int cap = (int)sizeof o, n = 0, count = 0, at = -1, field = 0;   // field: bytes of the field being written
+    int given = 0, skip = 0;                                         // lines handed out; skip: given before a retry
+    bool fresh = true;                                               // the next piece starts a field
     char err[100] = "";
-    Hits(char *out, int c) : o(out), cap(c) { reset(); }
+    Hits(LineFn e, void *c) : emit(e), ctx(c) { reset(); }
+    void flush() {
+        if (n && count > skip) emit(ctx, o), given = count;
+        n = 0, o[0] = 0;
+    }
     void put(const char *s, size_t k) {
+        if (count <= skip) return;   // handed out before the retry
         if (n + (int)k >= cap) k = text::whole(s, (size_t)(cap - 1 - n));
         for (size_t j = 0; j < k; ++j) o[n++] = s[j] == '\n' || s[j] == '\r' ? ' ' : s[j];   // one line per result
         o[n] = 0;
@@ -381,8 +390,8 @@ struct Hits : net::Sink {
         int limit = !strcmp(f, "title") ? 90 : !strcmp(f, "url") ? 120 : !strcmp(f, "summary") ? 240 : 0;
         if (!limit) return;
         if (i != h.at) {
+            h.flush();   // a line per result
             h.at = (int)i, h.count++;
-            if (h.n && h.n < h.cap - 1) h.o[h.n++] = '\n', h.o[h.n] = 0;   // a line per result
             char head[12];
             snprintf(head, sizeof head, "%d. ", h.count);
             h.put(head, strlen(head));
@@ -399,11 +408,11 @@ struct Hits : net::Sink {
         js.feed(p, k);   // a malformed reply: what came before it stays
         return true;
     }
-    void reset() override { n = 0, count = 0, at = -1, field = 0, fresh = true, err[0] = 0, o[0] = 0, js.begin(piece, this); }
+    void reset() override { skip = given, n = 0, count = 0, at = -1, field = 0, fresh = true, err[0] = 0, o[0] = 0, js.begin(piece, this); }
 };
 }  // namespace
 
-int web(const char *query, char *out, int cap, char *why, int wcap) {
+int web(const char *query, LineFn emit, void *ctx, char *why, int wcap) {
     int si = net::serviceIndex(LLM);
     if (si < 0) return snprintf(why, wcap, "no %s service", LLM), -1;
     auto b = built([&](Req &q) { q.raw("{\"query\":\""), q.esc(query), q.raw("\",\"count\":5}"); });
@@ -411,7 +420,7 @@ int web(const char *query, char *out, int cap, char *why, int wcap) {
     char auth[limits::SECRET + 8];
     if (!bearer(net::service(si).key, auth, sizeof auth, why, wcap)) return -1;
     if (!net::up(20000, why, wcap)) return memset(auth, 0, sizeof auth), -1;
-    Hits h(out, cap);
+    Hits h(emit, ctx);
     net::Header hd[] = {{"Authorization", auth}, {"Content-Type", "application/json"}};
     net::Request rq;
     rq.method = "POST", rq.url = SEARCH_URL, rq.headers = hd, rq.nheaders = 2, rq.body = &b, rq.timeoutMs = 30000, rq.attempts = 2;
@@ -419,6 +428,7 @@ int web(const char *query, char *out, int cap, char *why, int wcap) {
     uint32_t t0 = hal::ms();
     net::Result res = net::fetch(rq, h);
     memset(auth, 0, sizeof auth);
+    if (res.ok()) h.flush();
     char l[120];
     snprintf(l, sizeof l, "NB web %s status=%d results=%d ms=%u", net::errName(res.err), res.status, h.count, (unsigned)(hal::ms() - t0));
     consoleWrite(l);
@@ -486,7 +496,7 @@ Got transcribe(const char *pcm, Work &w, const char *&out, int &outLen, char *wh
     return OK;
 }
 
-Got organize(const char *words, const char *today, const Cats &cats, const Recent *rec, int nrec, Work &w, Items &out, char *why, int cap) {
+Got organize(const char *words, const char *today, const Cats &cats, const Recents &rec, Work &w, Items &out, char *why, int cap) {
     out = Items{};
     char *content = nullptr;
     size_t clen = 0;
@@ -503,7 +513,9 @@ Got organize(const char *words, const char *today, const Cats &cats, const Recen
         char auth[limits::SECRET + 8];
         if (!bearer(svc.key, auth, sizeof auth, why, cap)) return FAILED;
         if (!net::up(20000, why, cap)) return memset(auth, 0, sizeof auth), FAILED;
-        auto body = built([&](Req &q) {   // the words are read while it is sent ...
+        fs::Result fr;
+        if (fs::size(sysId(), words, fr) < 0) return memset(auth, 0, sizeof auth), snprintf(why, cap, "%s: %s", words, fr.why), FAILED;
+        auto body = built([&](Req &q) {   // the words are read from their file while it is sent (D60) ...
             q.raw("{\"model\":\""), q.raw(svc.model), q.raw("\","), q.raw(svc.extra ? svc.extra : "");
             q.raw("\"temperature\":0.2,\"response_format\":{\"type\":\"json_object\"},\"messages\":[{\"role\":\"system\",\"content\":\"");
             q.esc(SYSTEM);
@@ -511,9 +523,27 @@ Got organize(const char *words, const char *today, const Cats &cats, const Recen
             q.esc("今天："), q.esc(today), q.esc("\n分类表：");
             for (int i = 0; i < cats.n; ++i) q.esc(i ? "、" : ""), q.esc(cats.name[i]);
             q.esc("\n已有笔记（标题｜分类｜开头）：\n");
-            if (!nrec) q.esc("（无）\n");
-            for (int i = 0; i < nrec; ++i) q.esc("- "), q.esc(rec[i].title), q.esc("｜"), q.esc(rec[i].cat), q.esc("｜"), q.esc(rec[i].head), q.esc("\n");
-            q.esc("原文：\n"), q.esc(words);
+            if (!rec.n) q.esc("（无）\n");
+            for (int i = 0; i < rec.n; ++i) {   // counted from what the index said (no card read); read when sent
+                if (!q.c) {
+                    q.n += rec.at[i].promptLen;
+                    continue;
+                }
+                Recent r;
+                if (!rec.get(i, r)) {
+                    q.bad = true;
+                    continue;
+                }
+                q.esc("- "), q.esc(r.title), q.esc("｜"), q.esc(r.cat), q.esc("｜"), q.esc(r.head), q.esc("\n");
+            }
+            q.esc("原文：\n");
+            for (uint32_t at = 0;;) {   // in pieces the size of a (the error reply's room, free while sending)
+                fs::Result r;
+                int k = fs::readAt(sysId(), words, at, w.a, w.aCap, r);
+                if (k < 0) q.bad = true;
+                if (k <= 0) break;
+                q.esc(w.a, k), at += (uint32_t)k;
+            }
             q.raw("\"}]}");
         });
         Collect sink(w.b, w.bCap, w.a, w.aCap);   // ... and the reply may land over them (a 2xx one: never retried)
@@ -549,7 +579,7 @@ Got organize(const char *words, const char *today, const Cats &cats, const Recen
     // the checks (design §3.3): what does not fit is corrected, dropped or sent back
     static Parse P;   // feiyu task only (about 1 KB: off its stack)
     P = Parse{};
-    P.out = &out, P.rec = rec, P.nrec = nrec;
+    P.out = &out, P.rec = &rec;
     if (!json::walk(content, clen, field, &P)) return snprintf(why, cap, "the model's reply is not JSON"), FAILED;
     if (P.tooMany) return snprintf(why, cap, "more than %d items", MAX_ITEMS), FAILED;
     out.n = P.maxItem + 1;
@@ -563,7 +593,7 @@ Got organize(const char *words, const char *today, const Cats &cats, const Recen
         it.ntodos = k;
         if (!it.body.n && !it.ntodos) return snprintf(why, cap, "item %d says nothing (no body, no todo)", i + 1), FAILED;   // a bare todo is fine
         if (!P.hasTo[i]) return snprintf(why, cap, "item %d says not where it goes (to)", i + 1), FAILED;
-        it.target = same(P.to[i], "新建") ? -1 : recentOf(P.to[i], rec, nrec);   // not in the list: a new note
+        it.target = same(P.to[i], "新建") ? -1 : recentOf(P.to[i], rec);   // not in the list: a new note
         if (it.target < 0) {
             tidy(it.title);
             if (!it.title.n) it.title = titleFrom(it.body.n ? it.body : it.todos[0].text);   // the model left it out
@@ -574,7 +604,7 @@ Got organize(const char *words, const char *today, const Cats &cats, const Recen
         }
         it.nrelated = 0;   // only notes it was given, each once, never the one it goes into
         for (int r = 0; r < P.nrel[i]; ++r) {
-            int at = recentOf(P.related[i][r], rec, nrec);
+            int at = recentOf(P.related[i][r], rec);
             bool dup = at < 0 || at == it.target;
             for (int q = 0; q < it.nrelated && !dup; ++q) dup = it.related[q] == at;
             if (!dup) it.related[it.nrelated++] = at;

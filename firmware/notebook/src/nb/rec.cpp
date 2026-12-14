@@ -11,6 +11,7 @@
 #include "../core/clock/clock.h"
 #include "../core/console/console.h"
 #include "../core/hal/hal.h"
+#include "../core/fs/log.h"
 #include "../core/hal/os.h"
 #include "../core/mem/mem.h"
 #include "../core/task/tasks.h"
@@ -38,7 +39,11 @@ static_assert(WARMUP <= CHUNK, "the warm-up fits in the ring's last chunk");
 os::Signal go;
 std::atomic<bool> busy{false}, held{false}, isLive{false};
 std::atomic<uint32_t> recMs{0}, perPiece{120000};
-std::atomic<int> lvl{0}, pieceNo{0};
+std::atomic<int> pieceNo{0};
+// chunks handed to the microphone (the recording task's count, for the screen): what is filled of
+// them is what is heard, whether or not the card has taken it yet (D70)
+std::atomic<uint32_t> handed{0};
+std::atomic<uint32_t> liveAt{0};   // when sound began (the clock caps what is shown: the desktop fills at once)
 std::atomic<uint32_t> downAt{0}, upAt{0};   // the talk key: a tap is told by the clock (the first half is 128 ms of samples, more on the desktop)
 char noteText[64] = "";
 std::atomic<uint32_t> noteMs{0};
@@ -92,11 +97,13 @@ void run(void *) {
         int16_t *warm = chunk(RING - 1);
         for (int i = 0; i < WARMUP; ++i) warm[i] = MARK;
         uint32_t queued = 0, written = 0;   // chunks handed to the microphone / written to the card
+        handed = 0;
         if (ok && !hal::micQueue(warm, WARMUP)) ok = false;
         for (; ok && queued < (uint32_t)RING - 1; ++queued) hal::micQueue(chunk(queued), CHUNK);
         if (ok && !heard(warm + WARMUP - 1, 1000)) ok = false, snprintf(why, sizeof why, "the microphone gave nothing");
         const uint32_t tMic = hal::ms();
         if (ok) hal::micQueue(chunk(queued), CHUNK), ++queued;
+        handed = queued, liveAt = hal::ms();
         if (ok) isLive = true;
         inbox::Entry e;
         e.seq = inbox::newSeq();
@@ -112,7 +119,7 @@ void run(void *) {
             consoleWrite(l);
         }
         uint32_t samples = 0, inPiece = 0, t0 = hal::ms(), maxWrite = 0;
-        int k = 0, maxBatch = 0;
+        int k = 0, maxBatch = 0, dry = 0;   // dry: times the microphone had no buffer left (sound lost, D70)
         bool full = false;
         const uint32_t pieceSamples = perPiece.load() * (RATE / 1000);
         while (ok) {
@@ -138,9 +145,6 @@ void run(void *) {
             int16_t *h = chunk(written);
             if (!samples)
                 for (int i = 0; i < FADE; ++i) h[i] = (int16_t)((int32_t)h[i] * i / FADE);
-            int pk = 0;
-            for (int i = (n - 1) * CHUNK; i < n * CHUNK; ++i) pk = abs(h[i]) > pk ? abs(h[i]) : pk;
-            lvl = pk < 400 ? 0 : (int)fminf(5, log2f(pk / 400.0f) + 1);
             inbox::segPath(e.seq, k, "pcm", p, sizeof p);
             const uint32_t tw = hal::ms();
             const bool wrote = fs::append(sysId(), p, reinterpret_cast<const char *>(h), (size_t)n * CHUNK * sizeof(int16_t)).ok();
@@ -155,11 +159,18 @@ void run(void *) {
             if (last) break;
             // never ahead of the clock (the desktop's microphone has no pace of its own)
             while (samples * 1000 / RATE > hal::ms() - t0 + 300) os::sleepMs(5);
+            if (queued < written + RING && hal::micBusy() == 0) ++dry;   // all it had was filled before this: a gap
             for (; queued < written + RING; ++queued) hal::micQueue(chunk(queued), CHUNK);
+            handed = queued;
         }
         hal::micEnd();
-        if (samples) say("NB rec writes max=%ums batch=%d held=%u", (int)maxWrite, maxBatch, (unsigned)heldMs());
-        lvl = 0, isLive = false;
+        if (samples) {   // also kept in the log: how the card kept up (D70)
+            char l[112];
+            snprintf(l, sizeof l, "NB rec writes max=%ums batch=%d held=%u dry=%d", (unsigned)maxWrite, maxBatch, (unsigned)heldMs(), dry);
+            consoleWrite(l);
+            logs::put(dry ? logs::ERR : logs::OUT, "%s", l);
+        }
+        isLive = false;
         e.ms = samples * 1000 / RATE;
         e.segs = samples ? k + 1 : 0;
         if (!ok) {
@@ -167,7 +178,7 @@ void run(void *) {
             consoleWrite(why);
             setNote(tr("录音失败", "Recording failed"));
         }
-        if (heldMs() < MIN_MS) {   // a tap: it opens or closes her page (D27), nothing to say about it
+        if (heldMs() < MIN_MS) {   // a tap: not speech, nothing to say about it (D69)
             inbox::remove(e.seq);
             say("NB rec dropped seq=%d pieces=%d ms=%u", e.seq, e.segs, e.ms);
         } else {
@@ -209,8 +220,31 @@ void setHeld(bool h) {
 uint32_t heldMs() { return (upAt ? upAt.load() : hal::ms()) - downAt; }
 bool recording() { return busy; }
 bool live() { return isLive; }
-uint32_t ms() { return recMs; }
-int level() { return lvl; }
+// chunks the microphone has filled: handed, less those it is still filling
+uint32_t filled() {
+    uint32_t h = handed.load();
+    int busy = hal::micBusy();
+    return busy > 0 && (uint32_t)busy <= h ? h - (uint32_t)busy : h;
+}
+// while it records: what is heard so far, from the microphone (D70: it was what the card had taken,
+// and a card busy with her work made the seconds jump); after: what was kept
+uint32_t ms() {
+    if (!isLive) return recMs;
+    // the clock, up to the end of the chunk being filled: smooth while it hears, still when it ran dry
+    uint32_t heard = (filled() + 1) * CHUNK * 1000 / RATE;
+    uint32_t clockMs = hal::ms() - liveAt.load();
+    if (heard > clockMs) heard = clockMs;
+    return heard > recMs ? heard : recMs.load();
+}
+// the newest filled chunk's loudness, 0-5 (read on the front task, as the microphone goes on)
+int level() {
+    uint32_t f = filled();
+    if (!isLive || !f) return 0;
+    const int16_t *h = chunk(f - 1);
+    int pk = 0;
+    for (int i = 0; i < CHUNK; i += 4) pk = abs(h[i]) > pk ? abs(h[i]) : pk;
+    return pk < 400 ? 0 : (int)fminf(5, log2f(pk / 400.0f) + 1);
+}
 int piece() { return pieceNo; }
 const char *note() { return noteText; }
 uint32_t noteAt() { return noteMs; }
@@ -280,7 +314,7 @@ bool inject(const char *files, int &seq, char *why, int cap) {
         }
     }
     e.segs = samples ? k + 1 : 0;
-    e.ms = samples * 1000 / RATE;
+    e.ms = (uint32_t)((uint64_t)samples * 1000 / RATE);   // 9 minutes' samples × 1000 is past 32 bits
     if (!samples) return inbox::remove(e.seq), snprintf(why, cap, "no audio in %s", files), false;
     e.state = inbox::ASR;
     if (!inbox::save(e)) return snprintf(why, cap, "could not write the inbox entry"), false;

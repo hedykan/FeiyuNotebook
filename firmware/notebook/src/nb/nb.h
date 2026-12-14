@@ -6,7 +6,7 @@ namespace fy::nb {
 constexpr const char *FIRST_ROUTE = "home";   // 今天 (D27); the core's ROUTE_HOME, Fn+M
 constexpr const char *ROUTE_SETTINGS = "settings";   // Fn+S anywhere (D30)
 constexpr const char *ROUTE_PHONE = "phone";         // the phone setup, from settings (D31)
-constexpr const char *ROUTE_FEIYU = "feiyu";  // her page: Tab or G0 tapped anywhere opens and closes it (D27)
+constexpr const char *ROUTE_FEIYU = "feiyu";  // her page: U anywhere opens and closes it (D69); words said end on it (D27)
 void registerNotebook();   // before App::begin: pages, commands, the per-frame hook
 void afterBegin();         // after App::begin: memory parts, the recording task, the first round
 }  // namespace fy::nb

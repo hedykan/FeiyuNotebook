@@ -10,7 +10,7 @@ namespace fy::nb::talk {
 void begin();   // before App::begin: prompt, context, tools, the vault's policies; her last words heard
 // feiyu task: a recognised voice entry goes to her as a question; false when it cannot (then the
 // worker notes it itself)
-bool hand(const inbox::Entry &e, const char *words);
+bool hand(const inbox::Entry &e, const char *words);   // words: the entry's words file
 bool over(int seq);
 bool pending();       // an entry is with her (tests wait for it)
 // feiyu task (the worker, after her turn): what she did with the entry - commands, notes changed,

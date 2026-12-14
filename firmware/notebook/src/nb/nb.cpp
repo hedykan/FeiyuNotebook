@@ -12,6 +12,7 @@
 #include "../core/cmd/cmd.h"
 #include "../core/hal/hal.h"
 #include "../core/hal/os.h"
+#include "../core/task/tasks.h"
 #include "helper.h"
 #include "inbox.h"
 #include "pages.h"
@@ -72,16 +73,15 @@ void phoneTick(App &a) {
 // from any page (Tab does that through the core's ask route)
 void onTick(const Event &ev, void *) {
     App &a = app();
-    bool g0 = g0Down() || spaceDown(a);   // G0 or Space: held talks, a tap opens her page
+    bool g0 = g0Down() || spaceDown(a);   // G0 or Space: held talks (a tap does nothing, D69)
     // the talk keys: Tab, G0, Space, and in portrait ' (the hand is on the keyboard's right half, D29)
     rec::setHeld(hal::keyHeld(K_TAB, 0) || (portrait() && hal::keyHeld(K_CHAR, '\'')) || g0 || testHold);
     bool onSheet = !strcmp(a.route(), ROUTE_ASK);
     if (onSheet && !rec::recording()) {   // the recording ended: its sheet goes (never from inside a draw)
         a.back();
-        // a tap opens her page, or closes it when it is open; words said end on it, to see what she does (D27)
-        bool onHers = !strcmp(a.route(), ROUTE_FEIYU);
-        if (rec::heldMs() < rec::MIN_MS && onHers) a.back();
-        else if (!onHers) a.navigate(ROUTE_FEIYU);
+        // words said end on her page, to see what she does (D27); a tap was dropped and goes nowhere
+        // (D69: it opened her page, and the talk key did two things; U does that now)
+        if (rec::heldMs() >= rec::MIN_MS && strcmp(a.route(), ROUTE_FEIYU)) a.navigate(ROUTE_FEIYU);
     } else if (g0 && !g0Was && !rec::recording() && !onSheet)
         a.navigate(ROUTE_ASK);
     g0Was = g0;
@@ -127,7 +127,8 @@ int seqOf(const char *s) {
 
 // her commands (D23): what the notebook can do, for 肥鱼 and for a person at the console
 Res herCommand(Call &c, const char *op, const char *rest, bool &taken) {
-    static char out[2400];   // find / web / todos: one at a time (her commands run one by one)
+    // find / web / todos: a line each to her as it is found (D60: no buffer collects them)
+    auto put = [](void *cc, const char *l) { static_cast<Call *>(cc)->line(l); };
     char msg[200] = "";
     taken = true;
     if (!strcmp(op, "note") || !strcmp(op, "drop") || !strcmp(op, "retry")) {
@@ -139,31 +140,18 @@ Res herCommand(Call &c, const char *op, const char *rest, bool &taken) {
     }
     if (!strcmp(op, "find")) {
         if (!*rest) return c.fail("usage", "nb find <词…>");
-        int n = worker::find(rest, out, sizeof out);
-        for (char *l = out, *e; *l; l = e + 1) {
-            if (!(e = strchr(l, '\n'))) break;
-            *e = 0, c.line(l);
-        }
+        int n = worker::find(rest, put, &c);
         return n ? c.ok("found=%d", n) : c.ok("found=0 没有找到；全部笔记见 /agent/nb/index.txt");
     }
     if (!strcmp(op, "todos")) {   // the todos not ticked, as the home page has them
-        int n = todoLines(out, sizeof out);
+        int n = todoLines(put, &c);   // the lines come from the storage task (this one waits)
         if (n < 0) return c.fail("busy", "卡正忙，稍后再试");
-        for (char *l = out, *e; *l; l = e + 1) {
-            if (!(e = strchr(l, '\n'))) break;
-            *e = 0, c.line(l);
-        }
         return c.ok("todos=%d%s", n, n ? "" : " 没有没打钩的待办");
     }
     if (!strcmp(op, "web")) {   // outside facts (DeepSeek's search API): one line per result
         if (!*rest) return c.fail("usage", "nb web <搜索词>");
-        int n = helper::web(rest, out, sizeof out, msg, sizeof msg);
+        int n = helper::web(rest, put, &c, msg, sizeof msg);
         if (n < 0) return c.fail("web", "%s", msg);
-        for (char *l = out, *e; *l; l = e + 1) {
-            if ((e = strchr(l, '\n'))) *e = 0;
-            c.line(l);
-            if (!e) break;
-        }
         return c.ok("results=%d", n);
     }
     if (!strcmp(op, "open") || !strcmp(op, "show")) {
@@ -278,9 +266,15 @@ Res doKey(Call &c) {
     if (!strcmp(op, "hold")) return testHold = !strcmp(v, "on"), c.ok("hold=%d", (int)testHold);
     if (!strcmp(op, "g0")) return testG0 = !strcmp(v, "down"), c.ok("g0=%d", (int)testG0);
     if (!strcmp(op, "space")) return testSpace = !strcmp(v, "down"), c.ok("space=%d", (int)testSpace);
-    return c.fail("usage", "nbkey hold on|off | nbkey g0 down|up | nbkey space down|up");
+    if (!strcmp(op, "card")) {   // the card busy for v ms with something else (her work), as the recording goes on (D70)
+        static char ms[12];
+        snprintf(ms, sizeof ms, "%s", v);
+        bool q = tasks::storage([](const char *a) { os::sleepMs((uint32_t)atoi(a)); }, ms);
+        return q ? c.ok("card busy %s ms", ms) : c.fail("busy", "the storage queue is full");
+    }
+    return c.fail("usage", "nbkey hold on|off | nbkey g0 down|up | nbkey space down|up | nbkey card <ms>");
 }
-const cmd::Arg A_KEY[] = {{"key", cmd::Kind::Word, false, "hold（说话键）、g0（侧键）或 space（空格）"}, {"state", cmd::Kind::Word, false, "on|off 或 down|up"}};
+const cmd::Arg A_KEY[] = {{"key", cmd::Kind::Word, false, "hold（说话键）、g0（侧键）、space（空格），或 card（让卡忙一会儿）"}, {"state", cmd::Kind::Word, false, "on|off、down|up，或毫秒数"}};
 
 const cmd::Cmd CMDS[] = {
     {"nb", A_NB, 2, cmd::HUMAN | cmd::AGENT, Cat::System, cmd::F_FEIYU, "肥鱼笔记本：记、找、打开笔记，收件箱（肥鱼的工具）",
@@ -316,6 +310,11 @@ void afterBegin() {
     worker::begin();
     app().onSystem(SK_TURN, [](App &, const KeyEvent &) { return orient::next(), true; });   // Fn+R (D24)
     app().onSystem(SK_SETTINGS, [](App &a, const KeyEvent &) { return a.navigate(ROUTE_SETTINGS), true; });   // Fn+S (D30)
+    app().onSystem(SK_FEIYU, [](App &a, const KeyEvent &) {   // U (D69): her page, opened over this one or closed
+        if (!strcmp(a.route(), ROUTE_FEIYU)) return a.back(), true;
+        if (!strcmp(a.route(), ROUTE_ASK) || a.top()->exclusive()) return a.shake(), true;
+        return a.navigate(ROUTE_FEIYU), true;
+    });
     orient::begin();
 }
 

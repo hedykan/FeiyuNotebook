@@ -65,7 +65,7 @@ void Reply::reset() {
     argsLen_ = 0;
     cur_ = -1;
     stream_ = true;
-    fieldOpen_ = inContent_ = spoolBad_ = false;
+    fieldOpen_ = spoolBad_ = false, spoolField_ = 0;
     spoolLen_ = 0;
     b_.text[0] = 0;
 }
@@ -83,7 +83,9 @@ void Reply::begin(int s) {
     stream_ = s >= 200 && s < 300;
 }
 
-void Reply::spoolPath(int i, char *out, int cap) const { snprintf(out, (size_t)cap, "%s%d", b_.spool ? b_.spool : "", i); }
+void Reply::spoolPath(int i, char *out, int cap, char field) const {
+    snprintf(out, (size_t)cap, "%s%d%s", b_.spool ? b_.spool : "", i, field == 'o' ? "o" : field == 'n' ? "n" : "");
+}
 
 // ---------------------------------------------------------------- lines and events
 
@@ -184,7 +186,8 @@ void Reply::call(int index) {
     calls[index].off = argsLen_;
     calls[index].len = 0;
     calls[index].spooled = false, calls[index].content = 0;
-    fieldOpen_ = inContent_ = false;
+    calls[index].oldSpooled = calls[index].newSpooled = false, calls[index].oldLen = calls[index].newLen = 0;
+    fieldOpen_ = false, spoolField_ = 0;
     argJson.begin(argPiece, this);
     if (argsLen_ < b_.argsCap) b_.args[argsLen_] = 0;
 }
@@ -242,9 +245,11 @@ bool Reply::putEsc(const char *s, size_t n) {
 void Reply::spoolPut(const char *v, size_t n, bool last) {
     ToolCall &c = calls[cur_];
     char path[48];
-    spoolPath(cur_, path, sizeof path);
-    if (!c.spooled) {   // the first piece: the file starts empty
-        c.spooled = true;
+    spoolPath(cur_, path, sizeof path, spoolField_);
+    bool &on = spoolField_ == 'o' ? c.oldSpooled : spoolField_ == 'n' ? c.newSpooled : c.spooled;
+    uint32_t &len = spoolField_ == 'o' ? c.oldLen : spoolField_ == 'n' ? c.newLen : c.content;
+    if (!on) {   // the first piece: the file starts empty
+        on = true;
         fs::Result r = fs::write(sysId(), path, "", 0);
         if (!r.ok()) spoolBad_ = true;
     }
@@ -252,7 +257,7 @@ void Reply::spoolPut(const char *v, size_t n, bool last) {
         size_t k = b_.lineCap - spoolLen_ < n ? b_.lineCap - spoolLen_ : n;
         memcpy(b_.line + spoolLen_, v, k);
         spoolLen_ += k, v += k, n -= k;
-        c.content += (uint32_t)k;
+        len += (uint32_t)k;
         if (spoolLen_ == b_.lineCap) {
             if (!fs::append(sysId(), path, b_.line, spoolLen_).ok()) spoolBad_ = true;
             spoolLen_ = 0;
@@ -275,8 +280,8 @@ void Reply::argPiece(void *ctx, const char *path, char kind, const char *v, size
     ToolCall &c = r.calls[r.cur_];
     if (!r.fieldOpen_) {   // a new field: ,"key":
         if (!r.put(r.argsLen_ == c.off ? "{\"" : ",\"", 2) || !r.putEsc(path, strlen(path)) || !r.put("\":", 2)) return;
-        if (kind == 's') {
-            r.inContent_ = r.b_.spool && !strcmp(path, "content");
+        if (kind == 's') {   // a write's content, an edit's old and new: to the card, any length (D139, D68)
+            r.spoolField_ = !r.b_.spool ? 0 : !strcmp(path, "content") ? 'c' : !strcmp(path, "old") ? 'o' : !strcmp(path, "new") ? 'n' : 0;
             if (!r.put("\"", 1)) return;
             r.fieldOpen_ = true;
         }
@@ -285,16 +290,18 @@ void Reply::argPiece(void *ctx, const char *path, char kind, const char *v, size
         r.put(v, n);
         return;
     }
-    if (r.inContent_) r.spoolPut(v, n, !more);
+    if (r.spoolField_) r.spoolPut(v, n, !more);
     else r.putEsc(v, n);
     if (more) return;
-    if (r.inContent_) {   // what the arguments (and the conversation) keep instead of the content
+    if (r.spoolField_) {   // what the arguments (and the conversation) keep instead of the text
         char note[96];
-        snprintf(note, sizeof note, "(%u bytes, written straight to the file; not repeated here)", (unsigned)c.content);
+        uint32_t len = r.spoolField_ == 'o' ? c.oldLen : r.spoolField_ == 'n' ? c.newLen : c.content;
+        if (r.spoolField_ == 'c') snprintf(note, sizeof note, "(%u bytes, written straight to the file; not repeated here)", (unsigned)len);
+        else snprintf(note, sizeof note, "(%u bytes, kept on the card for the edit; not repeated here)", (unsigned)len);
         r.put(note, strlen(note));
     }
     r.put("\"", 1);
-    r.fieldOpen_ = r.inContent_ = false;
+    r.fieldOpen_ = false, r.spoolField_ = 0;
 }
 
 // ---------------------------------------------------------------- the reasoning

@@ -21,6 +21,7 @@
 #include "../core/version.h"
 #include "../core/fs/stream.h"
 #include "../core/hal/os.h"
+#include "../core/mem/mem.h"
 #include "../core/task/tasks.h"
 #include "../core/text/text.h"
 #include "../core/ui/kit.h"
@@ -294,9 +295,13 @@ void loadEntry(const char *) {
         n += snprintf(buf + n, cap - n, "%s", tr("\n—— 原文 ——\n", "\n—— As said ——\n"));
         inbox::path(e.seq, "text", p, sizeof p);
         fs::Result r;
-        k = fs::readAt(sysId(), p, 0, buf + n, cap - n - 1, r);
+        long all = fs::size(sysId(), p, r);
+        const int tail = 120;   // room kept for saying it is cut, and for what she did
+        k = fs::readAt(sysId(), p, 0, buf + n, cap - n - 1 - tail, r);
         if (k > 0) n += (int)text::whole(buf + n, (size_t)k);
         else n += snprintf(buf + n, cap - n, "%s", tr("（还没有转写）", "(not heard yet)"));
+        if (k > 0 && all > k)   // longer than the page holds: said, not cut silently (12 §2 principle 7)
+            n += snprintf(buf + n, cap - n, tr("\n……（原文共 %ld 字节，这里只显示开头；全文在当天的日志里）", "\n... (%ld bytes said: only the start is here; all of it is in the day's log)"), all);
         if (n < cap - 1 && buf[n - 1] != '\n') buf[n++] = '\n', buf[n] = 0;
         inbox::path(e.seq, "her", p, sizeof p);   // what she did with it (D39)
         int hn;
@@ -311,7 +316,8 @@ void loadEntry(const char *) {
 }
 
 // each line of a card file to fn, read in pieces (a line longer than the piece is cut)
-template <class F> void eachLine(const char *path, F fn) {
+// fn(line, where it starts in the file)
+template <class F> void eachLineAt(const char *path, F fn) {
     static char b[512];
     fs::Result r;
     uint32_t off = 0;
@@ -326,12 +332,15 @@ template <class F> void eachLine(const char *path, F fn) {
         if (!nl) nl = b + have;   // the last line, or one too long
         char keep = *nl;
         *nl = 0;
-        fn(b);
+        fn(b, off - (uint32_t)have);
         int used = (int)(nl - b) + (keep ? 1 : 0);
         memmove(b, b + used, (size_t)(have - used));
         have -= used;
         if (k <= 0 && !have) break;
     }
+}
+template <class F> void eachLine(const char *path, F fn) {
+    eachLineAt(path, [&](char *l, uint32_t) { fn(l); });
 }
 
 // ---- links on the reading page (D37): where each [[link]] of the text shown is, noted while it is drawn
@@ -456,6 +465,58 @@ void backlinks(char *buf, int cap) {
     buf[have] = add[0];
 }
 
+// The reading page's window on its file (D60): whole lines, at most WIN bytes, read when the cursor
+// leaves it. starts[k]: where window k starts (0 at 0; each next one where the one before ends), so
+// going back reads exactly the window that was there; past the table they are found again from its end.
+constexpr int WIN = 2048;
+struct Win {
+    uint32_t off = 0, size = 0;   // the window's first byte; the file's length
+    int len = 0, k = 0;           // bytes in the window; which window it is
+    bool more = false;            // the file goes on after it
+};
+Win win;
+int winWant = 0;       // the window to read next (the front task sets it, the storage job reads it)
+int winKnown = 1;      // starts[0..winKnown) are known
+uint32_t winPath = 0;  // the file the table is for (its path's hash)
+
+// whole lines of what was read at off: up to the last newline (all of it at the file's end; a line
+// longer than a window: cut at a whole character)
+int cutWindow(const char *b, int n, bool end) {
+    if (end) return n;
+    for (int i = n; i > 0; --i)
+        if (b[i - 1] == '\n') return i;
+    return (int)text::whole(b, (size_t)n);
+}
+
+// reads window k into buf (anchor: the window holding "^anchor" instead); -1 when the file cannot be read
+int readWindow(char *buf, fs::Result &r) {
+    uint32_t *starts = worker::readerStarts();
+    uint32_t h = nameHash(readPath, (int)strlen(readPath));
+    if (h != winPath) winPath = h, winKnown = 1;
+    starts[0] = 0;
+    long size = fs::size(sysId(), readPath, r);
+    if (size < 0) return -1;
+    char a[20] = "";
+    if (anchor[0]) snprintf(a, sizeof a, "^%s", anchor), winWant = 1 << 20;   // walk until it is found
+    int k = a[0] ? 0 : winWant < winKnown ? winWant : winKnown - 1;   // the nearest start known
+    uint32_t off = starts[k];
+    for (;;) {
+        int n = fs::readAt(sysId(), readPath, off, buf, WIN, r);
+        if (n < 0) return -1;
+        int len = cutWindow(buf, n, off + (uint32_t)n >= (uint32_t)size);
+        buf[len] = 0;
+        bool more = off + (uint32_t)len < (uint32_t)size && len > 0;
+        if (k + 1 < (int)mem::READ_STARTS && k + 1 >= winKnown) starts[k + 1] = off + (uint32_t)len, winKnown = k + 2;
+        if (k == winWant || !more || (a[0] && strstr(buf, a))) {
+            win = Win{off, (uint32_t)size, len, k, more};
+            winWant = k;
+            return len;
+        }
+        ++k;   // on: from the table when it is there, else where this one ends
+        off = k < winKnown ? starts[k] : off + (uint32_t)len;
+    }
+}
+
 void loadFile(const char *) {
     int cap;
     char *buf = worker::readerBuf(cap);
@@ -474,12 +535,11 @@ void loadFile(const char *) {
         }
         pendingLink[0] = 0;
     }
-    int k = fs::readAt(sysId(), readPath, 0, buf, cap - 1, r);
+    int k = readWindow(buf, r);
     if (k < 0) snprintf(buf, cap, tr("读不到：%s", "Cannot read: %s"), r.why);
-    else buf[text::whole(buf, (size_t)k)] = 0;
     textReady = true;
     redraw();
-    if (k >= 0) {   // then who links here (a moment later: many notes are read)
+    if (k >= 0 && !win.more) {   // at its end: who links here (a moment later: many notes are read)
         backlinks(buf, cap);
         redraw();
     }
@@ -616,13 +676,15 @@ public:
         if (linked())   // where the cursor's line is first, then the page put where it shows (D43)
             follow(shown, markdown(g, s, 4, BODY_Y + 1, W - 12, 0, top, true));
         lines = markdown(g, s, 4, BODY_Y + 1, W - 12, shown, top, linked());
-        scrollMarks(g, W - 5, BODY_Y + 1, FOOT_Y - 2, top > 0, top + shown < lines);
+        scrollMarks(g, W - 5, BODY_Y + 1, FOOT_Y - 2, top > 0 || above(), top + shown < lines || below());
         int fT = -1, fB = -1;
         if (linked()) fT = BODY_Y + 1 + (curV - top) * 13, fB = fT + curNL * 13;   // the cursor's line
         herCorner(a, g, false, fT, fB);
         bar(a, g);
     }
     virtual bool linked() const { return false; }
+    virtual bool above() const { return false; }   // more of the file before / after what is read
+    virtual bool below() const { return false; }
     virtual void follow(int, int) {}
     virtual void bar(App &a, Gfx &g) { hints(g, keys(a)); }
 };
@@ -662,8 +724,9 @@ public:
     static constexpr int HIST = 8;
     struct Was {
         char path[sizeof readPath];
-        int top, cur;
+        int top, cur, win;
     } hist[HIST];
+    bool toEnd = false;   // a window before was asked for: the cursor goes to its last line
     int cur = 0;   // the cursor, a line of the text (D43)
     int came = 0;  // the cursor just moved onto its line: +1 from above, -1 from below
     int nHist = 0;
@@ -679,8 +742,22 @@ public:
         if (!tasks::storage(loadFile, "")) textReady = true;
     }
     void enter(App &a) override {
-        nHist = 0, anchor[0] = 0, cur = 0;
+        nHist = 0, anchor[0] = 0, cur = 0, winWant = 0, toEnd = false;
         TextPage::enter(a);
+    }
+    bool above() const override { return win.k > 0; }
+    bool below() const override { return win.more; }
+    void draw(App &a, Gfx &g, const NodeList &nl) override {
+        if (toEnd && textReady) {   // the window before, read: the cursor on its last line, the page at its end
+            int cap;
+            markdown(g, worker::readerBuf(cap), 4, BODY_Y + 1, W - 12, 0, 0, true);
+            cur = nSrc > 0 ? nSrc - 1 : 0, cursorLine = cur, top = 1 << 20, came = -1, toEnd = false;
+        }
+        TextPage::draw(a, g, nl);
+    }
+    void window(int k, bool end) {   // another window of the same file
+        winWant = k, cur = 0, top = 0, toEnd = end, came = end ? -1 : 1;
+        reload();
     }
     // the link on the cursor's row (the first, or the one chosen with left / right)
     void pick(int dir = 0) {
@@ -720,16 +797,17 @@ public:
         if (nHist == HIST) memmove(hist, hist + 1, sizeof hist[0] * (HIST - 1)), nHist--;
         snprintf(hist[nHist].path, sizeof hist[0].path, "%s", readPath);
         hist[nHist].cur = cur;
+        hist[nHist].win = win.k;
         hist[nHist++].top = top;
         snprintf(pendingLink, sizeof pendingLink, "%s", target);
-        anchor[0] = 0, top = 0, cur = 0;
+        anchor[0] = 0, top = 0, cur = 0, winWant = 0, toEnd = false;
         reload();
     }
     bool onBack(App &a) override {
         if (!nHist) return false;
         --nHist;
         snprintf(readPath, sizeof readPath, "%s", hist[nHist].path);
-        top = hist[nHist].top, cur = hist[nHist].cur, anchor[0] = 0, pendingLink[0] = 0;
+        top = hist[nHist].top, cur = hist[nHist].cur, winWant = hist[nHist].win, toEnd = false, anchor[0] = 0, pendingLink[0] = 0;
         reload();
         a.invalidate();
         return true;
@@ -752,9 +830,11 @@ public:
         if (action == A_DOWN) {
             if (curV + curNL > top + shown) ++top;
             else if (cur + 1 < nSrc) ++cur, came = 1;
+            else if (textReady && win.more) return window(win.k + 1, false), a.invalidate(), true;   // on into the next window
         } else if (action == A_UP) {
             if (curV < top) --top;
             else if (cur > 0) --cur, came = -1;
+            else if (textReady && win.k > 0) return window(win.k - 1, true), a.invalidate(), true;   // back into the one before
         }
         pick(action == A_LEFT ? -1 : action == A_RIGHT ? 1 : 0);
         a.invalidate();
@@ -1061,7 +1141,7 @@ public:
     }
     void draw(App &a, Gfx &g, const NodeList &) override {
         if (!rec::recording()) return;   // done: the per-frame hook takes the sheet away (nb.cpp)
-        if (rec::heldMs() < rec::MIN_MS) return;   // a tap so far (it opens or closes her page, D27): no sheet yet
+        if (rec::heldMs() < rec::MIN_MS) return;   // a tap so far (dropped, D69): no sheet yet
         backdrop(g);
         // landscape: she on the left, the time and the level on her right; portrait (D24): one under another
         const bool tall = portrait();
@@ -1094,7 +1174,8 @@ public:
             g.text(FONT8, what, 70, y, T.text, AL_L, W - 90);
             y += 10;
         };
-        line("TAB", tr("点一下开关肥鱼页，按住对她说", "Tap: her page · hold: talk"));
+        line("TAB", tr("按住对肥鱼说（侧键、空格也行）", "Hold to talk (G0, Space too)"));
+        line("U", tr("开 / 关肥鱼页，打字时除外", "Her page, but not when typing"));
         Page *under = a.beneath(this);
         if (under) {
             KeyTable t = under->keys(a);
@@ -1110,33 +1191,40 @@ public:
     }
 };
 
-// ------------------------------------------------------------------ 肥鱼's page (D27): Tab or G0 tapped anywhere
-// opens it over the page you are on, tapped again closes it. The last few questions and her replies from the core's transcript (/agent/chat.log), newest at the
+// ------------------------------------------------------------------ 肥鱼's page (D27): U anywhere (D69)
+// opens it over the page you are on, U or ` closes it; I opens the inbox (D69: no longer on the home page). The last few questions and her replies from the core's transcript (/agent/chat.log), newest at the
 // bottom; while she works, what she is doing. She stands at the bottom right over the words.
-struct Turn {
+struct Turn {   // where a turn is in the transcript's window; its text is read from there when shown (D60)
+    int16_t at;   // -1: her step now
     bool mine;
-    char text[260];
 };
-constexpr int TURNS = 8;
+constexpr int TURNS = 8, TURN_TEXT = 260;
 
 class FeiyuPage : public Page {
 public:
     int up = 0;   // lines scrolled up from the newest
     Turn turns[TURNS];
     int nTurns = 0;
+    uint32_t seen = 0;   // the transcript's version the turns were found in
     const char *route() const override { return ROUTE_FEIYU; }
     bool animated() const override { return app().waiting || rec::recording() || worker::busy() || worker::activity()[0]; }
-    enum { A_UP = 1, A_DOWN };
+    enum { A_UP = 1, A_DOWN, A_INBOX };
     KeyTable keys(App &) const override {
         static const KeyBind B[] = {
             {K_UP, 0, FN_NO, A_UP, nullptr, "往前翻", "Up", 0},
             {K_DOWN, 0, FN_NO, A_DOWN, nullptr, "往后翻", "Down", 0},
-            {K_TAB, 0, FN_NO, 0, "TAB", "关掉 · 按住说", "Close · hold", KB_BAR},
+            {K_CHAR, 'u', FN_NO, 0, "U", "关掉", "Close", KB_BAR | KB_TOP},   // the system key's (SK_FEIYU), on the bar
+            {K_CHAR, 'i', FN_NO, A_INBOX, "I", "收件箱", "Inbox", KB_BAR | KB_TOP},
         };
-        return {B, 3};
+        return {B, 4};
     }
     void enter(App &) override { up = 0; }
     bool act(App &a, int action, const KeyEvent &) override {
+        if (action == A_INBOX) {   // the inbox in its place: ` from it comes back to the page under hers
+            a.back();
+            a.navigate("inbox");
+            return true;
+        }
         if (action == A_UP) up++;
         else if (action == A_DOWN) up = up > 0 ? up - 1 : 0;
         a.invalidate();
@@ -1147,34 +1235,41 @@ public:
     void load(App &a) {
         nTurns = 0;
         transcript::View v;
+        seen = transcript::version();
         int n = transcript::count();
         for (int i = 0; i < n; ++i) {
             transcript::Entry e;
             if (!transcript::at(i, e) || !e.nf) continue;
             bool mine = e.kind == transcript::ASK || e.kind == transcript::SAID;
             if (!mine && e.kind != transcript::SAY && e.kind != transcript::HELP) continue;
-            char t[240];
-            transcript::unescape(e.f[0].p, e.f[0].n, t, sizeof t);
-            const char *body = t, *who = mine ? tr("你：", "You: ") : tr("肥鱼：", "Feiyu: ");
-            if (mine && !strncmp(t, "[语音", strlen("[语音"))) {
-                const char *k = strstr(t, "] ");
-                if (k) body = k + 2, who = tr("你（语音）：", "You (said): ");
-            }
             if (nTurns == TURNS) memmove(turns, turns + 1, sizeof turns[0] * (TURNS - 1)), nTurns--;
-            turns[nTurns].mine = mine;
-            snprintf(turns[nTurns].text, sizeof turns[0].text, "%s%s", who, body);
-            nTurns++;
+            turns[nTurns++] = Turn{(int16_t)i, mine};
         }
-        if (a.waiting && nTurns < TURNS) {   // her step now
-            turns[nTurns].mine = false;
-            snprintf(turns[nTurns].text, sizeof turns[0].text, "%s%s", tr("肥鱼：", "Feiyu: "), a.progress[0] ? a.progress : tr("想一想…", "Thinking…"));
-            nTurns++;
+        if (a.waiting && nTurns < TURNS) turns[nTurns++] = Turn{-1, false};   // her step now
+    }
+    // a turn's text, read from the window (the front task, inside a View)
+    void text(App &a, const Turn &tn, char *out, int cap) const {
+        out[0] = 0;
+        if (tn.at < 0) {
+            snprintf(out, cap, "%s%s", tr("肥鱼：", "Feiyu: "), a.progress[0] ? a.progress : tr("想一想…", "Thinking…"));
+            return;
         }
+        transcript::Entry e;
+        if (!transcript::at(tn.at, e) || !e.nf) return;
+        char t[240];
+        transcript::unescape(e.f[0].p, e.f[0].n, t, sizeof t);
+        const char *body = t, *who = tn.mine ? tr("你：", "You: ") : tr("肥鱼：", "Feiyu: ");
+        if (tn.mine && !strncmp(t, "[语音", strlen("[语音"))) {
+            const char *k = strstr(t, "] ");
+            if (k) body = k + 2, who = tr("你（语音）：", "You (said): ");
+        }
+        snprintf(out, cap, "%s%s", who, body);
     }
     void build(App &a, NodeList &n) override {
         load(a);
-        char key[16];
-        for (int i = 0; i < nTurns; ++i) snprintf(key, sizeof key, "feiyu.%d", i), n.add(key, Role::Message, turns[i].text);
+        char key[16], t[TURN_TEXT];
+        transcript::View v;
+        for (int i = 0; i < nTurns; ++i) text(a, turns[i], t, sizeof t), snprintf(key, sizeof key, "feiyu.%d", i), n.add(key, Role::Message, t);
         n.add("feiyu.status", Role::Status, worker::activity()[0] ? worker::activity() : worker::said().text);
     }
     void draw(App &a, Gfx &g, const NodeList &) override {
@@ -1183,8 +1278,11 @@ public:
         const int x = 4, w = W - 8, top = BODY_Y + 2, rows = (SAY_Y - 2 - top) / TURN_LH;
         if (!nTurns)
             paragraph(g, FONT12, tr("按住侧键、Tab 或空格对我说：记一件事、找一篇笔记、问个问题。", "Hold G0, Tab or Space and tell me: something to take down, a note to find, a question."), x, top + 4, w - 40, 6, T.dim, TURN_LH);
+        if (seen != transcript::version()) load(a);   // the window moved since build
+        transcript::View v;
+        char t[TURN_TEXT];
         int lines[TURNS], total = 0;
-        for (int i = 0; i < nTurns; ++i) lines[i] = paragraphLines(FONT12, turns[i].text, w), total += lines[i];
+        for (int i = 0; i < nTurns; ++i) text(a, turns[i], t, sizeof t), lines[i] = paragraphLines(FONT12, t, w), total += lines[i];
         if (up > total - rows) up = total > rows ? total - rows : 0;
         int first = total - rows - up;   // the first line on screen
         if (first < 0) first = 0;
@@ -1193,7 +1291,8 @@ public:
             int skip = first > L ? first - L : 0;
             int y = top + (L + skip - first) * TURN_LH;
             int most = first + rows - (L + skip);
-            paragraph(g, FONT12, turns[i].text, x, y, w, most, turns[i].mine ? T.accL : T.text, TURN_LH, skip);
+            text(a, turns[i], t, sizeof t);
+            paragraph(g, FONT12, t, x, y, w, most, turns[i].mine ? T.accL : T.text, TURN_LH, skip);
         }
         scrollMarks(g, W - 3, top, SAY_Y - 2, first > 0, up > 0);
         herCorner(a, g, true);   // standing at the bottom right, over the words
@@ -1219,65 +1318,123 @@ std::atomic<uint32_t> vaultSeen{0};   // refresh() bumps vaultVer: the lists are
 std::atomic<uint32_t> vaultVer{1};
 
 
-// the todos not ticked in the latest NOTES notes (up to TODOS * 2), dated first, earliest first; the
-// storage task only (eachLine's buffer, the static tables)
-int collectTodos(Todo *got) {
-    static char rels[NOTES][96];   // oldest first; a note written again moves to the end
+// The todos not ticked in the latest NOTES notes (up to TODOS * 2), dated first, earliest first.
+// Kept as where they are (D60: the notes' paths and the todos' text are read again when they are
+// shown, instead of 7 KB of copies); the storage task only (eachLine's buffer, these tables).
+struct NoteAt {
+    uint32_t hash, off;   // its path's hash; its line in the index
+    uint16_t len;
+};
+struct TodoAt {
+    uint8_t note;      // in notesAt
+    uint16_t line;     // the line of the note it is on (as eachLine counts them)
+    char date[11];     // "" when it has none: what they are sorted by
+};
+NoteAt notesAt[NOTES];
+TodoAt todosAt[TODOS * 2];
+
+// "笔记/分类/标题.md" from an index line ("cat \t title \t head", cut in place); false: not one
+bool relOf(char *l, char *rel, int cap) {
+    char *t = strchr(l, '\t');
+    if (!t) return false;
+    *t++ = 0;
+    char *e = strchr(t, '\t');
+    if (e) *e = 0;
+    return *l && *t && snprintf(rel, cap, "笔记/%s/%s.md", l, t) < cap;
+}
+
+bool noteRel(const NoteAt &n, char *rel, int cap) {
+    char l[256];
+    fs::Result r;
+    if (n.len >= sizeof l || fs::readAt(sysId(), book::INDEX, n.off, l, n.len, r) != n.len) return false;
+    l[n.len] = 0;
+    return relOf(l, rel, cap);
+}
+
+// a todo line ("- [ ] text 📅 date") into t; false: not one
+bool todoOf(char *l, Todo &t) {
+    if (strncmp(l, "- [ ] ", 6)) return false;
+    t = Todo{};
+    char *d = strstr(l, "📅 ");
+    if (d) text::copyN(t.date, sizeof t.date, d + strlen("📅 "), 10), *d = 0;
+    char *e = l + strlen(l);
+    while (e > l + 6 && e[-1] == ' ') *--e = 0;
+    snprintf(t.text, sizeof t.text, "%s", l + 6);
+    t.text[text::whole(t.text, strlen(t.text))] = 0;
+    return true;
+}
+
+int collectTodos() {
     int nRel = 0;
-    eachLine(book::INDEX, [&](char *l) {   // cat \t title \t head, the latest last
-        char *t = strchr(l, '\t');
-        if (!t) return;
-        *t++ = 0;
-        char *e = strchr(t, '\t');
-        if (e) *e = 0;
+    eachLineAt(book::INDEX, [&](char *l, uint32_t at) {   // the latest last; a note written again moves to the end
+        uint16_t len = (uint16_t)strlen(l);
         char rel[96];
-        if (!*l || !*t || snprintf(rel, sizeof rel, "笔记/%s/%s.md", l, t) >= (int)sizeof rel) return;
-        int at = nRel;
-        for (int i = 0; i < nRel; ++i)
-            if (!strcmp(rels[i], rel)) at = i;
-        if (at == nRel && nRel == NOTES) at = 0;   // full: the oldest goes
-        if (at < nRel) memmove(rels[at], rels[at + 1], sizeof rels[0] * (size_t)(nRel - at - 1)), --nRel;
-        memcpy(rels[nRel++], rel, sizeof rel);
+        if (!relOf(l, rel, sizeof rel)) return;
+        uint32_t h = nameHash(rel, (int)strlen(rel));
+        int i = nRel;
+        for (int k = 0; k < nRel; ++k)
+            if (notesAt[k].hash == h) i = k;
+        if (i == nRel && nRel == NOTES) i = 0;   // full: the oldest goes
+        if (i < nRel) memmove(&notesAt[i], &notesAt[i + 1], sizeof notesAt[0] * (size_t)(nRel - i - 1)), --nRel;
+        notesAt[nRel++] = NoteAt{h, at, len};
     });
     int n = 0;
-    for (int i = 0; i < nRel; ++i) {
+    for (int i = 0; i < nRel && n < TODOS * 2; ++i) {
         tasks::storageService();   // a recording's writes between two notes (docs/11)
-        char p[112];
-        snprintf(p, sizeof p, "%s/%s", book::VAULT, rels[i]);
+        char rel[96], p[112];
+        if (!noteRel(notesAt[i], rel, sizeof rel)) continue;
+        snprintf(p, sizeof p, "%s/%s", book::VAULT, rel);
+        int line = 0;
         eachLine(p, [&](char *l) {
-            if (strncmp(l, "- [ ] ", 6) || n >= TODOS * 2) return;
-            Todo &t = got[n++];
-            t = Todo{};
-            char *d = strstr(l, "📅 ");
-            if (d) text::copyN(t.date, sizeof t.date, d + strlen("📅 "), 10), *d = 0;
-            char *e = l + strlen(l);
-            while (e > l + 6 && e[-1] == ' ') *--e = 0;
-            snprintf(t.text, sizeof t.text, "%s", l + 6);
-            t.text[text::whole(t.text, strlen(t.text))] = 0;
-            snprintf(t.rel, sizeof t.rel, "%s", rels[i]);
+            Todo t;
+            if (n < TODOS * 2 && todoOf(l, t)) {
+                TodoAt &a = todosAt[n++];
+                a.note = (uint8_t)i, a.line = (uint16_t)line;
+                memcpy(a.date, t.date, sizeof a.date);
+            }
+            line++;
         });
     }
     // dated first, earliest first; then the rest in the order found
     for (int i = 1; i < n; ++i)
         for (int j = i; j > 0; --j) {
-            const Todo &a = got[j - 1], &b = got[j];
+            const TodoAt &a = todosAt[j - 1], &b = todosAt[j];
             bool swap = (!a.date[0] && b.date[0]) || (a.date[0] && b.date[0] && strcmp(a.date, b.date) > 0);
             if (!swap) break;
-            Todo t = got[j];
-            got[j] = got[j - 1], got[j - 1] = t;
+            TodoAt t = todosAt[j];
+            todosAt[j] = todosAt[j - 1], todosAt[j - 1] = t;
         }
     return n;
 }
 
-Todo todoBuf[TODOS * 2];   // collectTodos's result: the home page and nb todos, both on the storage task
+// the i-th todo collected, read again from its note
+bool todoAt(int i, Todo &out) {
+    const TodoAt &a = todosAt[i];
+    char p[112];
+    if (!noteRel(notesAt[a.note], out.rel, sizeof out.rel)) return false;
+    char rel[sizeof out.rel];
+    memcpy(rel, out.rel, sizeof rel);
+    snprintf(p, sizeof p, "%s/%s", book::VAULT, rel);
+    int line = 0;
+    bool got = false;
+    eachLine(p, [&](char *l) {
+        if (line++ == a.line && todoOf(l, out)) got = true;
+    });
+    memcpy(out.rel, rel, sizeof rel);
+    return got;
+}
 
 void loadTodos(const char *) {
-    Todo *got = todoBuf;
-    int n = collectTodos(got);
+    int n = collectTodos(), k = 0;
+    Todo t;
+    for (int i = 0; i < n && k < TODOS; ++i) {
+        if (!todoAt(i, t)) continue;
+        os::Lock l(rowsLock);
+        todos[k++] = t;
+    }
     {
         os::Lock l(rowsLock);
-        nTodos = n < TODOS ? n : TODOS;
-        memcpy(todos, got, sizeof(Todo) * (size_t)nTodos);
+        nTodos = k;
         todosReady = true;
     }
     todosLoading = false;
@@ -1285,19 +1442,20 @@ void loadTodos(const char *) {
 }
 
 struct TodoAsk {
-    char *out;
-    int cap, n;
+    TodoLineFn emit;
+    void *ctx;
+    int n;
 };
-void todoJob(void *v) {   // one line a todo: date｜text｜note; whole lines only
+void todoJob(void *v) {   // one line a todo: date｜text｜note, handed out one by one (no buffer for all)
     TodoAsk &q = *static_cast<TodoAsk *>(v);
-    Todo *got = todoBuf;
-    int n = collectTodos(got), k = 0;
-    q.out[0] = 0, q.n = 0;
+    int n = collectTodos();
+    q.n = 0;
     for (int i = 0; i < n; ++i) {
+        Todo t;
+        if (!todoAt(i, t)) continue;
         char l[220];
-        int m = snprintf(l, sizeof l, "%s｜%s｜%s\n", got[i].date[0] ? got[i].date : tr("无日期", "no date"), got[i].text, got[i].rel);
-        if (m >= (int)sizeof l || k + m >= q.cap) break;
-        memcpy(q.out + k, l, (size_t)m + 1), k += m, q.n++;
+        snprintf(l, sizeof l, "%s｜%s｜%s", t.date[0] ? t.date : tr("无日期", "no date"), t.text, t.rel);
+        q.emit(q.ctx, l), q.n++;
     }
 }
 
@@ -1324,22 +1482,21 @@ void bootScreen(App &a, Gfx &g) {
 class TodayPage : public Page {
 public:
     int sel = 0;
-    uint32_t seenRows = 0xFFFFFFFF;
     const char *route() const override { return "home"; }
     bool animated() const override { return herBusy() || booting(); }
-    enum { A_UP = 1, A_DOWN, A_OPEN, A_INBOX, A_DIR, A_TYPE };
+    enum { A_UP = 1, A_DOWN, A_OPEN, A_DIR, A_TYPE };
     KeyTable keys(App &) const override {
         static const KeyBind B[] = {
             {K_UP, 0, FN_NO, A_UP, nullptr, "上一条", "Up", 0},
             {K_DOWN, 0, FN_NO, A_DOWN, nullptr, "下一条", "Down", 0},
             {K_OK, 0, FN_NO, A_OPEN, "ENT", "打开", "Open", KB_BAR},
-            {K_CHAR, 'i', FN_NO, A_INBOX, "I", "收件箱", "Inbox", KB_BAR},
+            {K_CHAR, 'u', FN_NO, 0, "U", "肥鱼", "Feiyu", KB_BAR},   // the system key's (SK_FEIYU, D69), on the bar
             {K_CHAR, 'o', FN_NO, A_DIR, "O", "笔记库", "Notes", KB_BAR},
             {K_CHAR, 'n', FN_NO, A_TYPE, "N", "打字记", "Type", KB_BAR},
         };
         return {B, 6};
     }
-    void enter(App &) override { vaultSeen = 0, seenRows = 0xFFFFFFFF; }
+    void enter(App &) override { vaultSeen = 0; }
     bool act(App &a, int action, const KeyEvent &) override {
         if (action == A_UP) sel = sel > 0 ? sel - 1 : 0;
         else if (action == A_DOWN) sel = sel + 1 < nTodos ? sel + 1 : sel;
@@ -1348,7 +1505,7 @@ public:
             snprintf(readPath, sizeof readPath, "%s/%s", book::VAULT, todos[sel].rel);
             a.navigate("read");
         } else
-            a.navigate(action == A_INBOX ? "inbox" : action == A_DIR ? "dir" : "type");
+            a.navigate(action == A_DIR ? "dir" : "type");
         a.invalidate();
         return true;
     }
@@ -1359,11 +1516,6 @@ public:
             todosLoading = true;
             if (!tasks::storage(loadTodos, "")) todosLoading = false;
         }
-        if (worker::changes() != seenRows && !rowsLoading && !rec::recording()) {   // the inbox's latest
-            seenRows = worker::changes();
-            rowsLoading = true;
-            if (!tasks::storage(loadRows, "")) rowsLoading = false;
-        }
         const char *setup = guide::hint();   // as the say line: what she does, what is not set up, what she said
         n.add("today.status", Role::Status, doing(true)[0] ? doing(true) : setup[0] ? setup : worker::said().text);
         os::Lock l(rowsLock);
@@ -1373,10 +1525,6 @@ public:
             snprintf(key, sizeof key, "today.todo.%d", i);
             snprintf(label, sizeof label, "%s%s%s", todos[i].text, todos[i].date[0] ? tr(" 截止 ", " due ") : "", todos[i].date);
             n.add(key, Role::Item, label, 0, 0, 0, 0, (uint8_t)(NF_FOCUSABLE | (i == sel ? NF_SELECTED : 0)));
-        }
-        for (int i = 0; i < nRows && i < 3; ++i) {
-            snprintf(key, sizeof key, "today.inbox.%d", rows[i].seq);
-            n.add(key, Role::Text, rows[i].text);
         }
     }
     void draw(App &a, Gfx &g, const NodeList &) override {
@@ -1394,22 +1542,13 @@ public:
         section(g, 4, y, tr("待办", "To do"));
         y += 11;
         if (!nTodos) g.text(FONT12, todosReady ? tr("没有没勾的待办", "Nothing left to do") : tr("读取中…", "Reading…"), 8, y + 1, T.dim), y += ROW_H;
-        const int inboxRows = nRows < 3 ? nRows : 3;
-        const int room = (SAY_Y - 2 - y - (inboxRows ? 11 + inboxRows * ROW_H : 0)) / ROW_H;
+        const int room = (SAY_Y - 2 - y) / ROW_H;   // the whole page is the todos' (D69: the inbox is on her page)
         int top = sel >= room ? sel - room + 1 : 0, fT = -1, fB = -1;
         for (int i = top; i < nTodos && i < top + room; ++i, y += ROW_H) {
             const Todo &t = todos[i];
             if (i == sel) fT = y, fB = y + ROW_H;
             bool late = t.date[0] && today[0] && strcmp(t.date, today) < 0;
             row(g, 0, y, W, ROW_H, t.text, t.date[0] ? t.date + 5 : "", IC_NONE, i == sel, late);
-        }
-        if (inboxRows) {
-            y += 2;
-            section(g, 4, y, tr("收件箱", "Inbox"));
-            y += 11;
-            for (int i = 0; i < inboxRows; ++i, y += ROW_H) {
-                row(g, 0, y, W, ROW_H, rows[i].text, inbox::label(rows[i].state, rows[i].her), rows[i].src == 'k' ? IC_EDIT : IC_SPEAKER, false);
-            }
         }
         herCorner(a, g, true, fT, fB);
         sayLine(g, true);
@@ -1700,8 +1839,8 @@ bool openNote(const char *rel, char *why, int cap) {
     return true;
 }
 
-int todoLines(char *out, int cap) {
-    TodoAsk q{out, cap, 0};
+int todoLines(TodoLineFn emit, void *ctx) {
+    TodoAsk q{emit, ctx, 0};
     if (tasks::onStorage()) todoJob(&q);
     else if (!tasks::storageWait(todoJob, &q)) return -1;
     return q.n;

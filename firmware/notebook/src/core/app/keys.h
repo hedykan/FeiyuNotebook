@@ -50,7 +50,7 @@ int keyBar(const KeyTable &t, char *out, int cap);
 // The system keys (layer 1) in one table: App runs their actions, systemKey() checks against it and
 // the Fn+H help lists it (D125 S5, B42-B43: they were if-chains in App, a list in the help and a
 // third copy in systemKey). SK_PAUSE is the game's (App::onSystem); the rest are App's own.
-enum SysAction : uint8_t { SK_BACK = 1, SK_ASK, SK_PAUSE, SK_HOME, SK_HELP, SK_FULL, SK_SEARCH, SK_FOCUS, SK_TURN, SK_SETTINGS, SK_COUNT };   // SK_TURN, SK_SETTINGS: the firmware's (onSystem), D24 / D30
+enum SysAction : uint8_t { SK_BACK = 1, SK_ASK, SK_PAUSE, SK_HOME, SK_HELP, SK_FULL, SK_SEARCH, SK_FOCUS, SK_TURN, SK_SETTINGS, SK_FEIYU, SK_COUNT };   // SK_TURN, SK_SETTINGS, SK_FEIYU: the firmware's (onSystem), D24 / D30 / D69
 extern const KeyTable SYSTEM_KEYS;
 // a system key: true when App takes it before the page (the test checks no table binds one)
 bool systemKey(const KeyEvent &k);

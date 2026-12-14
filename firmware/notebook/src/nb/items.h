@@ -25,6 +25,36 @@ struct Recent {
     char head[HEAD_BYTES];
 };
 
+// FNV-1a of n bytes, continued from h (the latest notes are told apart by their names' hashes, D60)
+inline uint32_t nameHash(const char *s, int n, uint32_t h = 2166136261u) {
+    for (int i = 0; i < n; ++i) h = (h ^ (uint8_t)s[i]) * 16777619u;
+    return h;
+}
+// the bytes s takes inside a JSON string, escaped as the assistant's requests escape it
+inline int jsonLen(const char *s, int n) {
+    int k = 0;
+    for (int i = 0; i < n; ++i) {
+        uint8_t c = (uint8_t)s[i];
+        k += c == '"' || c == '\\' || c == '\n' ? 2 : c < 0x20 ? 6 : 1;
+    }
+    return k;
+}
+
+// One of the latest notes, as where its line is in the index (D60: the lines are read when they are
+// needed, ~11 ms each, instead of held: 12 bytes a note instead of 95)
+struct RecentAt {
+    uint32_t off;         // its line in the index
+    uint16_t len;         // the line's bytes, without '\n'
+    uint16_t promptLen;   // "- title｜cat｜head\n" as a request carries it (escaped): counted, not read
+    uint32_t title;       // nameHash of the title: "to" and "related" are matched by it
+};
+struct Recents {
+    int n = 0;
+    RecentAt at[MAX_RECENT];
+    bool (*read)(const RecentAt &, Recent &) = nullptr;   // the notebook's: reads that line
+    bool get(int i, Recent &out) const { return i >= 0 && i < n && read && read(at[i], out); }
+};
+
 struct Str {
     const char *p = "";
     int n = 0;

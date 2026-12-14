@@ -19,8 +19,8 @@ Put the card in a computer and open it with Obsidian as it is: nothing to conver
 | **Say it, it is kept** | Hold G0 / Tab, talk, let go. The recording goes to the inbox first, then is transcribed, logged and organised into notes |
 | **One breath, several notes** | "Three things today: …; …; …" becomes three notes, each in its category; todos are Obsidian Tasks (`- [ ] … 📅 date`) |
 | **Nothing said is lost** | Your words stay word for word in `日志/<year-month>/<date>.md` (the log); every note links back to its block there |
-| **Today** | The home page lists the todos not ticked (dated ones first) and the latest inbox entries |
-| **Talk to her** | Tap Tab for her page: ask her to find a note, open one, tick a todo, add one, list what is to do, search the web. Open the inbox entry to see what she did |
+| **Today** | The home page holds only the todos not ticked (dated ones first), all of it |
+| **Talk to her** | U opens her page (the microphone stays off): ask her to find a note, open one, tick a todo, add one, list what is to do, search the web. On her page I opens the inbox; open an entry to see what she did |
 | **Links** | In a note ↑↓ choose a `[[link]]`, Enter follows it (a title, a path, or a block in a log), `` ` `` goes back step by step; the notes that mention this one are listed at the end |
 | **Offline** | Recording, typing, reading, links and settings need no network; asked while offline she says she will start once online, and does |
 | **Landscape / portrait** | Stand it up and the screen turns, the keys move to the keyboard's right half; Fn+R locks the direction |
@@ -50,10 +50,11 @@ The vault's own names stay Chinese in every language: the folders `日志` (logs
 | On any page | |
 |:--|:--|
 | Hold G0 / Tab (portrait: `'`) | Talk to her; let go to keep it |
-| Tap G0 / Tab (portrait: `'`) | Open / close her page |
+| U | Open / close her page (while typing U is just u) |
 | `` ` `` (portrait: Del) | Back |
 | H / Fn+M | Home (Today); while typing H is just h |
-| I / O / N | Inbox / Notes / Type a note |
+| O / N | Notes / Type a note |
+| I (on her page) | Inbox |
 | Fn+S | Settings |
 | Fn+R | Landscape / portrait / follow gravity |
 | Fn+H | The keys of this page |

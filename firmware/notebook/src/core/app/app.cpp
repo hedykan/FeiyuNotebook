@@ -269,7 +269,14 @@ void App::writePage(fs::TextOut &o) {
         bool isTop = i == depth_ - 1;
         o.fmt("{\"layer\":%d,\"route\":", i - b);
         o.json(p->route());
-        o.fmt(",\"overlay\":%s,\"top\":%s}\n", p->overlay() ? "true" : "false", isTop ? "true" : "false");
+        o.fmt(",\"overlay\":%s,\"top\":%s", p->overlay() ? "true" : "false", isTop ? "true" : "false");
+        if (isTop) {   // the hint bar as drawn ("cap|what|cap|what"): the keys the page shows (D69 tests it)
+            char bar[240];
+            keyBar(p->keys(*this), bar, sizeof bar);
+            o.str(",\"bar\":");
+            o.json(bar);
+        }
+        o.str("}\n");
         // the drawing lists keep their slots: streaming builds into nothing
         nodes_.beginStream(&o, isTop ? p->focus : -1);
         p->build(*this, nodes_);

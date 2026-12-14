@@ -120,17 +120,20 @@ bool hand(const inbox::Entry &e, const char *words) {
     }
     char q[limits::ASK + 1];
     int head = snprintf(q, sizeof q, "[语音 条目=%d%s] ", e.seq, said);
-    int wl = (int)strlen(words), room = (int)sizeof q - head - 1;
-    if (wl <= room) snprintf(q + head, sizeof q - head, "%s", words);
-    else {   // too long for a question: the start, and where all of it is
-        char path[48];
-        inbox::path(e.seq, "text", path, sizeof path);
+    int room = (int)sizeof q - head - 1;
+    fs::Result r;
+    long wl = fs::size(sysId(), words, r);   // read from the file: only what the question holds (D60)
+    if (wl < 0) return false;
+    if (wl <= room) {
+        if (fs::readAt(sysId(), words, 0, q + head, (int)wl, r) != (int)wl) return false;
+        q[head + wl] = 0;
+    } else {   // too long for a question: the start, and where all of it is
         char tail[96];
-        int tl = snprintf(tail, sizeof tail, "…（全文 %s）", path);
+        int tl = snprintf(tail, sizeof tail, "…（全文 %s）", words);
         int k = room - tl;
-        while (k > 0 && ((unsigned char)words[k] & 0xC0) == 0x80) k--;   // whole characters
-        if (k <= 0) return false;
-        snprintf(q + head, sizeof q - head, "%.*s%s", k, words, tail);
+        if (k <= 0 || fs::readAt(sysId(), words, 0, q + head, k, r) != k) return false;
+        k = (int)text::whole(q + head, (size_t)k);   // whole characters
+        snprintf(q + head + k, sizeof q - head - k, "%s", tail);
     }
     turnFrom = transcript::total();
     askedAt = hal::ms(), phase = ASKED;
