@@ -20,8 +20,9 @@ namespace fy::tasks {
 // table's work went to the heap and out of check's frame instead of a bigger stack (the stack is
 // heap too, and her requests need the heap: at 10 KB they failed, DESIGN-pages §14).
 // The notebook (D60, 12-13): the feiyu task peaked at 10.5 KB (an entry organised inside her turn,
-// nb note, after voice rounds, uploads and a 16 KB request): 15 KB keeps it at 70%
-constexpr uint32_t FEIYU_STACK = 15 * 1024, STORAGE_STACK = 8 * 1024;
+// nb note, after voice rounds, uploads and a 16 KB request): 15 KB keeps it at 70%. With D68 (results
+// collected onto the card) it peaked at 12.6 KB (12-14, 82%): 16 KB keeps it at 77% (D71)
+constexpr uint32_t FEIYU_STACK = 16 * 1024, STORAGE_STACK = 8 * 1024;
 constexpr int JOB_ARG = limits::JOB_ARG + 1;   // a console line (160) plus who runs it
 
 using JobFn = void (*)(const char *arg);

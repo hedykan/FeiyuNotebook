@@ -28,11 +28,13 @@ const Said &said();
 void say(const char *text, bool bad);
 
 char *readerBuf(int &cap);   // the reader page's buffer (front task and storage jobs it starts)
+uint32_t *readerStarts();    // where the reading page's windows start (mem::READ_STARTS of them)
 
 // her nb commands (D23), on the feiyu task: msg says what came of it
 bool note(int seq, char *msg, int cap);    // log it and organise it now
 bool drop(int seq, char *msg, int cap);    // words to her, not a note: not logged
 bool retry(int seq, char *msg, int cap);   // a failed entry organised again
-int find(const char *words, char *out, int cap);   // notes holding any of the words: "笔记/分类/标题.md｜开头" lines
+using LineFn = void (*)(void *ctx, const char *line);
+int find(const char *words, LineFn emit, void *ctx);   // notes holding any of the words: "笔记/分类/标题.md｜开头" lines
 
 }  // namespace fy::nb::worker

@@ -508,6 +508,174 @@ fs::Result edit(const char *path, const char *p, size_t m, const char *nt, size_
     return r;
 }
 
+// ---- an edit whose old and new texts are files on the card (D68): any length, never whole in memory.
+// Pass 1 finds the old text by a rolling hash over the file (a second reader on the same file gives
+// the byte leaving the window), and where the hash matches compares the bytes with the old text's
+// file; it must be there exactly once. Pass 2 copies the file's start, the new text's file and the
+// file's rest into the temp file. The card has two file slots: the second reader's slot lends itself
+// to the old text's file while a match is checked, and pass 2 opens one source at a time.
+char lagB[256], cmpA[128], cmpB[128];   // the second reader's bytes; a match checked piece by piece
+constexpr uint32_t HB = 257;
+
+// the bytes of the open file fd at [at, at + m) equal the file oldFull? fd's offset is put back
+bool sameAt(int fd, uint32_t at, const char *oldFull, uint32_t m, bool &same) {
+    same = false;
+    off_t back = ::lseek(fd, 0, SEEK_CUR);
+    File o;
+    if (back < 0 || openFile(oldFull, O_RDONLY, o) < 0) return false;
+    bool ok = ::lseek(fd, (off_t)at, SEEK_SET) == (off_t)at;
+    same = ok;
+    for (uint32_t done = 0; ok && same && done < m;) {
+        int want = (int)(m - done < sizeof cmpA ? m - done : sizeof cmpA);
+        int a = (int)::read(fd, cmpA, want), b = (int)::read(o.fd, cmpB, want);
+        if (a < 0 || b < 0) ok = false;
+        else if (a != want || b != want || memcmp(cmpA, cmpB, (size_t)want)) same = false;
+        done += (uint32_t)want;
+    }
+    closeFile(o);
+    return ok && ::lseek(fd, back, SEEK_SET) == back;
+}
+
+fs::Result editFrom(const char *path, const char *oldPath, uint32_t m, const char *newPath, uint32_t nn) {
+    dropKept();
+    fs::Result r;
+    if (!usable(r)) return r;
+    if (!m) {
+        r.err = fs::Err::NotFoundText;
+        snprintf(r.why, sizeof r.why, "the old text is empty");
+        return r;
+    }
+    char *f = F, *fn = FN, of[FULL], nf[FULL];
+    full(path, f);
+    full(path, fn, TEMP_SUFFIX);
+    full(oldPath, of);
+    full(newPath, nf);
+    struct stat s;
+    if (!statOf(f, s)) return fail("stat", path, errno);
+    if (S_ISDIR(s.st_mode)) return fail("edit", path, EISDIR);
+    const uint32_t size = (uint32_t)s.st_size;
+    uint32_t hOld = 0, pw = 1;   // the old text's hash, and HB^m (mod 2^32)
+    {
+        File o;
+        if (openFile(of, O_RDONLY, o) < 0) return fail("open", oldPath, errno);
+        uint32_t got = 0;
+        for (;;) {
+            int n = (int)::read(o.fd, io, sizeof io);
+            if (n < 0) {
+                int e = errno;
+                closeFile(o);
+                return fail("read", oldPath, e);
+            }
+            if (!n) break;
+            for (int i = 0; i < n; ++i) hOld = hOld * HB + (uint8_t)io[i], pw *= HB;
+            got += (uint32_t)n;
+        }
+        closeFile(o);
+        if (got != m) {
+            r.err = fs::Err::IO;
+            snprintf(r.why, sizeof r.why, "the old text was not kept whole (%u of %u bytes)", (unsigned)got, (unsigned)m);
+            return r;
+        }
+    }
+    // pass 1: count (overlapping ones too, up to two); nothing is written unless there is exactly one
+    int found = 0;
+    uint32_t pos = 0;
+    if (m <= size) {
+        File in, lag;
+        if (openFile(f, O_RDONLY, in) < 0) return fail("open", path, errno);
+        if (openFile(f, O_RDONLY, lag) < 0) {
+            int e = errno;
+            closeFile(in);
+            return fail("open", path, e);
+        }
+        uint32_t h = 0, i = 0, lagNext = 0;   // i: bytes taken in; lagNext: where the second reader goes on
+        int lagN = 0, lagI = 0;
+        bool bad = false;
+        while (!bad && found < 2) {
+            int n = (int)::read(in.fd, io, sizeof io);
+            if (n < 0) bad = true;
+            if (n <= 0) break;
+            for (int k = 0; k < n && !bad && found < 2; ++k, ++i) {
+                h = h * HB + (uint8_t)io[k];
+                if (i >= m) {   // the byte m back leaves the window
+                    if (lagI == lagN) {
+                        lagN = (int)::read(lag.fd, lagB, sizeof lagB), lagI = 0;
+                        if (lagN <= 0) {
+                            bad = true;
+                            break;
+                        }
+                        lagNext += (uint32_t)lagN;
+                    }
+                    h -= (uint32_t)(uint8_t)lagB[lagI++] * pw;
+                }
+                if (i + 1 >= m && h == hOld) {   // the same hash: the bytes say
+                    bool same = false;
+                    closeFile(lag);
+                    if (!sameAt(in.fd, i + 1 - m, of, m, same) || openFile(f, O_RDONLY, lag) < 0 ||
+                        ::lseek(lag.fd, (off_t)lagNext, SEEK_SET) != (off_t)lagNext)
+                        bad = true;
+                    else if (same && found++ == 0)
+                        pos = i + 1 - m;
+                }
+            }
+        }
+        int e = errno;
+        closeFile(in);
+        closeFile(lag);
+        if (bad) return fail("read", path, e);
+    }
+    if (found != 1) {
+        r.err = found ? fs::Err::NotUnique : fs::Err::NotFoundText;
+        if (found) snprintf(r.why, sizeof r.why, "the old text is in the file more than once; give more of it so it is unique");
+        else snprintf(r.why, sizeof r.why, "the old text is not in the file (it must match exactly)");
+        return r;
+    }
+    // pass 2: the start, the new text, the rest, into the temp file
+    File in, o, nw;
+    if (openFile(f, O_RDONLY, in) < 0) return fail("open", path, errno);
+    if (openFile(fn, O_WRONLY | O_CREAT | O_TRUNC, o) < 0) {
+        int e = errno;
+        closeFile(in);
+        return fail("create", path, e);
+    }
+    obn = 0;
+    int newlines = 0;
+    bool ok = true;
+    auto copy = [&](int fd, uint32_t n, bool count) {
+        while (ok && n) {
+            int k = (int)::read(fd, io, n < sizeof io ? n : sizeof io);
+            if (k <= 0) {
+                ok = false;
+                break;
+            }
+            if (count)
+                for (int j = 0; j < k; ++j) newlines += io[j] == '\n';
+            ok = out(o.fd, io, (size_t)k);
+            n -= (uint32_t)k;
+        }
+    };
+    copy(in.fd, pos, true);
+    closeFile(in);
+    if (ok && openFile(nf, O_RDONLY, nw) < 0) ok = false;
+    if (ok) copy(nw.fd, nn, false);
+    closeFile(nw);
+    if (ok && (openFile(f, O_RDONLY, in) < 0 || ::lseek(in.fd, (off_t)(pos + m), SEEK_SET) != (off_t)(pos + m))) ok = false;
+    if (ok) copy(in.fd, size - pos - m, false);
+    closeFile(in);
+    ok = ok && flushOut(o.fd) && ::fsync(o.fd) == 0;
+    int e = errno;
+    closeFile(o);
+    if (!ok) {
+        ::unlink(fn);
+        return fail("edit", path, e ? e : EIO);
+    }
+    fs::Result c = commit(path, f, fn, true, 0);
+    if (!c.ok()) return c;
+    r.line = newlines + 1;
+    r.bytes = size - m + nn;
+    return r;
+}
+
 fs::Result list(const char *path, fs::Sink &sink) {
     dropKeptIf(path);
     fs::Result r;
@@ -566,78 +734,72 @@ fs::Result remove(const char *path) {
     return r;
 }
 
+// the trash folder d (NNNN-<flat> files): how many there are (of flat alone when flat is given), the
+// oldest's name, the highest number. Read again for each removal: nothing of the folder is kept in
+// memory (D60: it was 64 names copied, 5.9 KB on the heap)
+struct TrashScan {
+    int count = 0, oldest = -1, top = 0;
+    char name[72] = "";
+};
+TrashScan scanTrash(const char *d, const char *flat) {
+    TrashScan s;
+    if (DIR *dp = ::opendir(d)) {
+        while (struct dirent *e = ::readdir(dp)) {
+            int q = 0, at = 0;
+            if (sscanf(e->d_name, "%d-%n", &q, &at) != 1 || at <= 0 || strlen(e->d_name) >= sizeof s.name) continue;
+            if (q > s.top) s.top = q;
+            if (flat && strcmp(e->d_name + at, flat)) continue;
+            s.count++;
+            if (s.oldest < 0 || q < s.oldest) s.oldest = q, snprintf(s.name, sizeof s.name, "%s", e->d_name);
+        }
+        ::closedir(dp);
+    }
+    return s;
+}
+
 fs::Result keep(const char *path, const char *dir, const char *flat, bool move, int perName, int total, char *kept, int cap) {
     dropKept();
     fs::Result r;
     kept[0] = 0;
     if (!usable(r)) return r;
-    struct Work {   // on the heap: the storage task's stack is FatFS's
-        char f[FULL], d[FULL], t[FULL], buf[512];
-        int seq[64];
-        char name[64][72];
-    } *w = static_cast<Work *>(malloc(sizeof(Work)));
-    if (!w) {
-        r.err = fs::Err::Busy;
-        snprintf(r.why, sizeof r.why, "no memory to keep %s", path);
-        return r;
-    }
-    full(path, w->f);
-    full(dir, w->d);
+    static char d[FULL];   // the storage task's: one operation at a time
+    char *f = F, *t = FN;
+    full(path, f);
+    full(dir, d);
     struct stat s;
-    if (!statOf(w->f, s) || S_ISDIR(s.st_mode)) {   // nothing to keep
-        free(w);
-        return r;
-    }
-    ::mkdir(w->d, 0777);   // there already: fine
-    int n = 0, top = 0;
-    if (DIR *dp = ::opendir(w->d)) {
-        while (struct dirent *e = ::readdir(dp)) {
-            int q = 0, at = 0;
-            if (n < 64 && sscanf(e->d_name, "%d-%n", &q, &at) == 1 && at > 0 && strlen(e->d_name) < sizeof w->name[0]) {
-                w->seq[n] = q;
-                snprintf(w->name[n++], sizeof w->name[0], "%s", e->d_name);
-                if (q > top) top = q;
-            }
-        }
-        ::closedir(dp);
-    }
+    if (!statOf(f, s) || S_ISDIR(s.st_mode)) return r;   // nothing to keep
+    ::mkdir(d, 0777);   // there already: fine
     // room: the oldest of this name past perName - 1, then the oldest of all past total - 1
     for (int pass = 0; pass < 2; ++pass)
         for (;;) {
-            int count = 0, oldest = -1;
-            for (int i = 0; i < n; ++i) {
-                if (w->seq[i] < 0) continue;
-                if (pass == 0 && strcmp(strchr(w->name[i], '-') + 1, flat)) continue;
-                count++;
-                if (oldest < 0 || w->seq[i] < w->seq[oldest]) oldest = i;
-            }
-            if (count < (pass == 0 ? perName : total) || oldest < 0) break;
-            snprintf(w->t, FULL, "%s/%s", w->d, w->name[oldest]);
-            ::unlink(w->t);
-            w->seq[oldest] = -1;
+            TrashScan sc = scanTrash(d, pass == 0 ? flat : nullptr);
+            if (sc.count < (pass == 0 ? perName : total) || sc.oldest < 0) break;
+            snprintf(t, FULL, "%s/%s", d, sc.name);
+            if (::unlink(t) != 0) break;
         }
-    snprintf(w->t, FULL, "%s/%04d-%s", w->d, top + 1, flat);
+    int top = scanTrash(d, nullptr).top;
+    snprintf(t, FULL, "%s/%04d-%s", d, top + 1, flat);
     bool done;
-    if (move) done = ::rename(w->f, w->t) == 0;
+    if (move) done = ::rename(f, t) == 0;
     else {
         File in, out;
-        done = openFile(w->f, O_RDONLY, in) >= 0;
-        if (done && openFile(w->t, O_WRONLY | O_CREAT | O_TRUNC, out) < 0) closeFile(in), done = false;
+        done = openFile(f, O_RDONLY, in) >= 0;
+        if (done && openFile(t, O_WRONLY | O_CREAT | O_TRUNC, out) < 0) closeFile(in), done = false;
         if (done) {
             for (;;) {
-                int k = (int)::read(in.fd, w->buf, sizeof w->buf);
+                int k = (int)::read(in.fd, io, sizeof io);
                 if (k <= 0) {
                     done = k == 0;
                     break;
                 }
-                if (::write(out.fd, w->buf, k) != k) {
+                if (::write(out.fd, io, k) != k) {
                     done = false;
                     break;
                 }
             }
             done = done && ::fsync(out.fd) == 0;
             closeFile(in), closeFile(out);
-            if (!done) ::unlink(w->t);
+            if (!done) ::unlink(t);
         }
     }
     if (done) snprintf(kept, cap, "%s/%04d-%s", dir, top + 1, flat);
@@ -645,7 +807,6 @@ fs::Result keep(const char *path, const char *dir, const char *flat, bool move, 
         r.err = fs::Err::IO;
         snprintf(r.why, sizeof r.why, "%s not kept in the trash (errno %d)", path, errno);
     }
-    free(w);
     return r;
 }
 
@@ -692,6 +853,47 @@ fs::Result append(const char *path, const char *s, size_t n, uint32_t cap) {
     }
     closeFile(fd);
     if (!ok) return fail("append", path, e);
+    return r;
+}
+
+fs::Result appendFrom(const char *path, Source &src) {
+    dropKept();
+    fs::Result r;
+    if (!usable(r)) return r;
+    char f[FULL];
+    full(path, f);
+    if (!parents(path)) return fail("mkdir", path, errno);
+    File fd;
+    if (openFile(f, O_WRONLY | O_CREAT | O_APPEND, fd) < 0) return fail("open", path, errno);
+    off_t was = ::lseek(fd.fd, 0, SEEK_END);
+    uint32_t total = 0;
+    int e = 0;
+    bool lost = false;   // the source failed
+    for (;;) {
+        int n = src.next(io, sizeof io);
+        if (n < 0) {
+            lost = true;
+            break;
+        }
+        if (n == 0) break;
+        if (::write(fd.fd, io, n) != n) {
+            e = errno;
+            break;
+        }
+        total += (uint32_t)n;
+    }
+    if (!lost && !e && ::fsync(fd.fd) != 0) e = errno;
+    if (lost || e) {
+        if (was >= 0 && ::ftruncate(fd.fd, was) == 0) ::fsync(fd.fd);
+        closeFile(fd);
+        if (!lost) return fail("append", path, e);
+        r.err = fs::Err::IO;
+        const char *why = src.error();
+        snprintf(r.why, sizeof r.why, "%s: not appended (%s)", path, why && *why ? why : "the content could not be produced");
+        return r;
+    }
+    closeFile(fd);
+    r.bytes = total;
     return r;
 }
 

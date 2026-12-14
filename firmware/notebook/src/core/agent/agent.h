@@ -27,12 +27,13 @@ constexpr uint32_t WINDOW_KEEP = 12 * 1024;       // down to at most this (whole
 constexpr uint32_t WINDOW_COMPACT = 64 * 1024;
 void setCompactAt(uint32_t bytes);   // tests: a smaller window (0: WINDOW_COMPACT)
 constexpr int MAX_TOKENS = 8192;                  // a reply's length the model is asked for (D139)
-constexpr int TOOL_ARGS = 5120;                    // a reply's tool calls together (a write's content within it)
+constexpr int TOOL_ARGS = 1536;                    // a reply's tool calls together (a write's content, an edit's texts spooled, D68)
 constexpr int STUCK_REPEATS = 3;                   // the same error this many times in a row: she stops and asks
 int stepBudget();                                  // her working steps a question (Settings > 每轮最多步数); 0: none
 const char *builtinPrompt();
 uint32_t questionNo();                             // which question she is on (a person's "allow all" lasts its length)                       // the system prompt built in (tests check what it no longer says)
-constexpr int RESULT_MAX = 4 * 1024;              // one operation's result in the window
+constexpr int RESULT_MAX = 4 * 1024;              // one operation's result in the window (on the card first, D68)
+constexpr int RESULT_HEAD = 1024;                 // ... of it in memory: its start
 
 constexpr const char *WINDOW = "/agent/window.jsonl";
 constexpr const char *PROMPT_FILE = "/agent/prompt.md";

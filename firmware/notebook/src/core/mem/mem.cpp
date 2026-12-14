@@ -34,8 +34,7 @@ bool begin() {
     if (ok) return true;
     bool all = true;
     // the biggest first, while the heap is still in one piece
-    static const Id order[] = {TLS, REC, TURN, READ};
-    lentOut[WORK] = true;   // taken while used (D59); the turn is carved (D60)
+    static const Id order[] = {TLS, REC, TURN, WORK, READ};   // all of them (D60)
     for (Id id : order) {
         Region &r = regions[id];
         void *b = hal::allocRegion(r.size);
@@ -62,13 +61,7 @@ Region region(Id id) {
     return r;
 }
 
-bool take(Id id) { return regions[id].kind == ARENA && (lentOut[id] ? reclaim(id) : blocks[id] != nullptr); }
-
-void give(Id id) {
-    if (lentOut[id] || !blocks[id]) return;
-    if (arenas[id].peak() > regions[id].peak) regions[id].peak = arenas[id].peak();
-    lend(id);
-}
+bool has(Id id) { return regions[id].kind == ARENA && !lentOut[id] && blocks[id] != nullptr; }
 
 void *block(Id id) { return regions[id].kind == BLOCK ? blocks[id] : nullptr; }
 
@@ -92,7 +85,7 @@ bool reclaim(Id id) {
     uint32_t size[Arena::MAX_POOLS] = {}, need = regions[id].size;
     int n = 0;
     while (need && n < Arena::MAX_POOLS) {
-        // the first piece at least RECLAIM_FIRST, or the whole of a region smaller than that (D59: the turn)
+        // the first piece at least RECLAIM_FIRST, or the whole of a region smaller than that
         const uint32_t least = n ? RECLAIM_PIECE : need < RECLAIM_FIRST ? need : RECLAIM_FIRST;
         int big = hal::heapLargest();
         uint32_t want = need;

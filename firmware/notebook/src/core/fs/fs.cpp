@@ -232,7 +232,7 @@ struct WriteJob {
     card::Source *src;
     const char *oldT, *newT;
     size_t oldN, newN;
-    int op;   // 0 write, 1 edit, 2 remove, 3 rename (to: newT)
+    int op;   // 0 write, 1 edit, 2 remove, 3 rename (to: newT), 4 edit from files (oldT, newT: card paths)
     int cut;
     Result r;
     char flat[64] = "";   // kept in the trash first (D147): its name there, "" when not
@@ -276,6 +276,7 @@ void writeCard(void *c) {
     }
     else if (j.op == 1) j.r = card::edit(j.cp, j.oldT, j.oldN, j.newT, j.newN);
     else if (j.op == 3) j.r = card::rename(j.cp, j.newT);
+    else if (j.op == 4) j.r = card::editFrom(j.cp, j.oldT, (uint32_t)j.oldN, j.newT, (uint32_t)j.newN);
     else j.r = card::remove(j.cp);
 }
 
@@ -646,6 +647,21 @@ Result edit(const Id &id, const char *path, const char *oldText, size_t oldLen, 
     return j.r;
 }
 
+Result editFrom(const Id &id, const char *path, const char *oldFile, uint32_t oldLen, const char *newFile, uint32_t newLen) {
+    Result r;
+    Path p, po, pn;
+    char cp[PATH_LEN + 16], co[PATH_LEN + 16], cn[PATH_LEN + 16];
+    if (!prepareWrite(id, path, p, cp, sizeof cp, r)) return r;
+    if (!parse(oldFile, po, r.why, sizeof r.why) || !parse(newFile, pn, r.why, sizeof r.why)) return r.err = Err::BadPath, r;
+    cardPathOf(po, co, sizeof co);
+    cardPathOf(pn, cn, sizeof cn);
+    if (lowBattery(newLen, r)) return r;
+    WriteJob j{cp, nullptr, co, cn, oldLen, newLen, 4, 0, Result{}};
+    if (!viaStorage(writeCard, &j, r)) return r;
+    notify(p, j.r);
+    return j.r;
+}
+
 Result remove(const Id &id, const char *path) {
     Result r;
     Path p;
@@ -834,6 +850,52 @@ Result append(const Id &id, const char *path, const char *data, size_t n) {
         return r;
     notify(p, j.r);
     return j.r;
+}
+
+Result appendFrom(const Id &id, const char *path, Source &src) {
+    Result r;
+    Path p;
+    char cp[PATH_LEN + 16];
+    if (!prepareWrite(id, path, p, cp, sizeof cp, r)) return r;
+    struct J {
+        const char *cp;
+        Source *s;
+        Result r;
+    } j{cp, &src, Result{}};
+    if (!viaStorage([](void *c) {
+            J &x = *static_cast<J *>(c);
+            x.r = card::appendFrom(x.cp, *x.s);
+        }, &j, r))
+        return r;
+    notify(p, j.r);
+    return j.r;
+}
+
+int FileSource::next(char *buf, int cap) {
+    Result r;
+    int k = readAt(*id_, path_, off_, buf, cap, r);
+    if (k < 0) {
+        snprintf(why_, sizeof why_, "%s: %s", path_, r.why[0] ? r.why : "unreadable");
+        return -1;
+    }
+    off_ += (uint32_t)k;
+    return k;
+}
+
+int BytesSource::next(char *buf, int cap) {
+    size_t k = n_ - at_ < (size_t)cap ? n_ - at_ : (size_t)cap;
+    memcpy(buf, d_ + at_, k);
+    at_ += k;
+    return (int)k;
+}
+
+int ConcatSource::next(char *buf, int cap) {
+    while (at_ < n_) {
+        int k = parts_[at_]->next(buf, cap);
+        if (k != 0) return k;   // bytes, or a failure
+        ++at_;
+    }
+    return 0;
 }
 
 int readAt(const Id &id, const char *path, uint32_t off, char *buf, int cap, Result &r) {

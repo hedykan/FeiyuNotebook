@@ -1,5 +1,6 @@
 // Desktop HAL for the test harness: simulated clock, the last frame kept in memory, console on stdout.
 #include <math.h>
+#include <mutex>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -65,17 +66,35 @@ uint32_t radioHeap() { return 0; }
 bool desktopWifi = false;
 bool wifiConnected() { return desktopWifi; }
 void wifiHold(bool) {}
-// a 440 Hz tone at a third of full scale: the recording path has something to carry
-static uint32_t micAt = 0;
+// a 440 Hz tone at a third of full scale: the recording path has something to carry. A buffer is
+// filled at once. With FY_MIC_PACED set it counts as busy until the clock reaches its end, one after
+// another, as the device's microphone fills them (D70: a card held up longer than the ring runs it
+// dry); not by default: the desktop's clock goes by frames and runs ahead of a busy machine's threads
+static const bool micPaced = getenv("FY_MIC_PACED") != nullptr;
+static uint32_t micAt = 0, micLast = 0, micEnds[MIC_QUEUE];
+static int micN = 0;
+static std::mutex micM;
 bool micBegin(uint32_t) {
-    micAt = 0;
+    std::lock_guard<std::mutex> g(micM);
+    micAt = 0, micN = 0, micLast = ms();
     return true;
 }
 bool micQueue(int16_t *buf, size_t n) {
+    std::lock_guard<std::mutex> g(micM);
+    while (micN && micEnds[0] <= ms()) memmove(micEnds, micEnds + 1, sizeof micEnds[0] * --micN);
+    if (micPaced && micN == MIC_QUEUE) return false;
     for (size_t i = 0; i < n; ++i, ++micAt) buf[i] = (int16_t)(10000 * sin(2 * 3.14159265 * 440 * micAt / 16000.0));
+    uint32_t from = micLast > ms() ? micLast : ms();   // run dry meanwhile: what was not heard is gone
+    micLast = from + (uint32_t)(n * 1000 / 16000);
+    if (micPaced) micEnds[micN++] = micLast;
     return true;
 }
-int micBusy() { return 0; }
+int micBusy() {
+    if (!micPaced) return 0;
+    std::lock_guard<std::mutex> g(micM);
+    while (micN && micEnds[0] <= ms()) memmove(micEnds, micEnds + 1, sizeof micEnds[0] * --micN);
+    return micN;
+}
 void micEnd() {}
 void tlsRegion(bool) {}
 void tlsStats(uint32_t &connections, uint32_t &heapFallbacks) { connections = heapFallbacks = 0; }

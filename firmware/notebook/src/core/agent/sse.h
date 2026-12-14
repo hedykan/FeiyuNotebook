@@ -30,6 +30,8 @@ struct ToolCall {
     uint32_t off, len;   // the arguments: args() + off, len bytes, NUL after them
     bool spooled;        // its "content" is in the file <spool><index> (D139)
     uint32_t content;    // ... that many bytes
+    bool oldSpooled, newSpooled;   // an edit's "old" / "new" in <spool><index>o / n (D68)
+    uint32_t oldLen, newLen;       // ... that many bytes
 };
 
 struct Buffers {
@@ -79,8 +81,8 @@ public:
 
     const char *text() const { return b_.text; }
     char *args(int i) const { return b_.args + calls[i].off; }
-    // the file a call's spooled content is in
-    void spoolPath(int i, char *out, int cap) const;
+    // the file a call's spooled content is in; field 'o' / 'n': its spooled old / new text (D68)
+    void spoolPath(int i, char *out, int cap, char field = 0) const;
 
 private:
     enum Line : uint8_t { L_START, L_SKIP, L_DATA_WS, L_DATA, L_DONE };
@@ -94,7 +96,7 @@ private:
     bool stream_ = true;      // a 2xx reply: events; otherwise the whole body is kept
     // the call's arguments being re-written
     bool fieldOpen_ = false;  // a string value is open in args
-    bool inContent_ = false;  // ... and it is the spooled content
+    char spoolField_ = 0;     // ... and it is spooled: 'c' content, 'o' old, 'n' new (0: kept in args)
     size_t spoolLen_ = 0;     // bytes in line waiting for the spool file
     bool spoolBad_ = false;
 

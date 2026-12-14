@@ -7,6 +7,8 @@
 #include "../agent/transcript.h"
 #include "../app/app.h"
 #include "../cmd/cmd.h"
+#include "../hal/hal.h"
+#include "../task/front.h"
 #include "console.h"
 
 namespace fy::console {
@@ -118,7 +120,17 @@ Res doAsk(Call &c) {   // not sent (too long) is said, not OK (12-02: a long ask
 
 Res doSay(Call &c) {
     transcript::add(transcript::SAY, c.arg(0));   // as her words are (D101)
-    app().bus.publish(Ev::AgentSay, c.arg(0));
+    // whole, by the front task's call (the text stays the caller's until it is copied): an event's
+    // text holds 111 bytes and cut the rest (D60)
+    front::Result r = front::callCtx([](void *t) {
+        const char *text = static_cast<const char *>(t);
+        app().say(text);
+        static char line[cmd::LINE];   // front task only
+        snprintf(line, sizeof line, "SAY %s", text);
+        hal::writeLine(line);
+        return true;
+    }, const_cast<char *>(c.arg(0)), 2000);
+    if (r != front::Result::Ok) return c.fail("busy", "say: the screen did not take it (%s)", front::resultName(r));
     return c.ok();
 }
 

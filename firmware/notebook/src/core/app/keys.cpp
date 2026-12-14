@@ -63,7 +63,7 @@ int keyBar(const KeyTable &t, char *out, int cap) {
     if (!first([](const KeyBind &b) { return (b.code == K_UP || b.code == K_DOWN || b.code == K_LEFT || b.code == K_RIGHT) && b.fn != FN_YES; }))
         first([](const KeyBind &b) { return b.code == K_UP || b.code == K_DOWN || b.code == K_LEFT || b.code == K_RIGHT; });
     first([](const KeyBind &b) { return b.code == K_OK && b.fn != FN_YES; });
-    if (!first([](const KeyBind &b) { return b.code == K_TAB; })) add("TAB", "问肥鱼", "Ask");   // every page: a system key
+    if (!first([](const KeyBind &b) { return b.code == K_TAB; })) add("TAB", "按住说", "Hold: talk");   // every page: a system key
     for (int pass = 0; pass < 2; ++pass)   // KB_TOP ones first
         for (int i = 0; i < t.n; ++i) {
             const KeyBind &b = t.b[i];
@@ -77,13 +77,15 @@ int keyBar(const KeyTable &t, char *out, int cap) {
 namespace {
 const KeyBind SYS[] = {
     {K_BACK, 0, FN_NO, SK_BACK, "`", "返回上一层", "Back one level", 0},
-    {K_TAB, 0, FN_ANY, SK_ASK, "TAB", "问肥鱼 · 按住说话", "Ask Feiyu · hold to talk", 0},
+    {K_TAB, 0, FN_ANY, SK_ASK, "TAB", "按住对肥鱼说", "Hold to talk to Feiyu", 0},
     {K_BACK, 0, FN_YES, SK_PAUSE, "Fn+`", "暂停 / 继续肥鱼", "Pause / resume her", 0},
     {K_CHAR, '`', FN_YES, SK_PAUSE, nullptr, nullptr, nullptr, 0},   // the same key, as some keyboards send it
     {K_CHAR, 'h', FN_YES, SK_HELP, "Fn+H", "本页按键（这一页能按什么）", "These keys", 0},
     {K_CHAR, 'm', FN_YES, SK_HOME, "Fn+M", "回首页", "Home", 0},
     {K_CHAR, 'h', FN_NO, SK_HOME, "H", "回首页", "Home", 0},   // D36: one key home (not on a typing page)
     {K_CHAR, 'H', FN_NO, SK_HOME, nullptr, nullptr, nullptr, 0},
+    {K_CHAR, 'u', FN_NO, SK_FEIYU, "U", "肥鱼页（开 / 关）", "Feiyu's page", 0},   // D69: not a talk key's tap (not on a typing page)
+    {K_CHAR, 'U', FN_NO, SK_FEIYU, nullptr, nullptr, nullptr, 0},
     {K_CHAR, 'f', FN_YES, SK_FULL, "Fn+F", "全屏 / 恢复", "Full screen", 0},
     {K_CHAR, 's', FN_YES, SK_SETTINGS, "Fn+S", "设置", "Settings", 0},   // D30: no page here searched (page search had it)
     {K_CHAR, 'j', FN_YES, SK_FOCUS, "Fn+J", "输入栏 / 列表", "Input / list", 0},

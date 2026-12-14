@@ -6,6 +6,8 @@
 
 namespace fy::nb::helper {
 
+constexpr int AUDIO = 768 + 1024;   // transcribe's a: a piece of audio and its base64
+
 struct Work {        // the caller's buffers: a request is built in a, the reply lands in b
     char *a;
     int aCap;
@@ -18,10 +20,11 @@ enum Got : int { FAILED = 0, OK = 1, SILENT = -1 };   // SILENT: nothing was sai
 // one recording piece (16 kHz mono 16-bit PCM on the card): its words in out (they point into w.b)
 Got transcribe(const char *pcm, Work &w, const char *&out, int &outLen, char *why, int cap);
 // the words into items; today: "2026-12-08（周二）"
-Got organize(const char *words, const char *today, const Cats &cats, const Recent *rec, int nrec, Work &w, Items &out, char *why, int cap);
+Got organize(const char *words, const char *today, const Cats &cats, const Recents &rec, Work &w, Items &out, char *why, int cap);
 
 // a web search (DeepSeek's search API): one line per result "N. 标题｜网址｜摘要"; the results, -1 on failure
-int web(const char *query, char *out, int cap, char *why, int wcap);
+using LineFn = void (*)(void *ctx, const char *line);
+int web(const char *query, LineFn emit, void *ctx, char *why, int wcap);   // results, a line each as they come
 
 // the clock from a small request's Date header (the console has no clock of its own until a reply)
 bool syncClock(char *why, int cap);

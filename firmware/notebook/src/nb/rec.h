@@ -7,7 +7,7 @@
 
 namespace fy::nb::rec {
 
-constexpr uint32_t MIN_MS = 300;   // shorter is a tap, not speech: Tab / G0 tapped opens or closes 肥鱼's page (D27)
+constexpr uint32_t MIN_MS = 300;   // shorter is a tap, not speech: dropped, nothing else (D69)
 
 void begin();                      // after App::begin: the task and its buffers
 bool start();                      // front task: record while the talk key is held; false when busy

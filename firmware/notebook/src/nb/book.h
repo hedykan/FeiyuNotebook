@@ -14,19 +14,23 @@ namespace fy::nb::book {
 
 constexpr const char *VAULT = "/saves/nb";
 constexpr const char *INDEX = "/agent/nb/index.txt";   // every note written, the latest last (rel \t cat \t title \t head)
-constexpr int SCRATCH = 8 * 1024;                       // a note is put together in this much
+// the notebook's own small text (the record of where items go, the log's line): notes are written as
+// they are produced (D60: was 8 KB, a whole note)
+constexpr int SCRATCH = 1536;
 
 bool ensure();                                  // the vault's category table exists
 bool cats(Cats &out);
 bool addCat(const char *name, char *why, int cap);
-int recents(Recent *out, int cap, char *scratch);   // the latest notes written, newest first (scratch: SCRATCH bytes)
+int recents(Recents &out, char *scratch);   // the latest notes written, newest first (scratch: SCRATCH bytes)
+bool recentLine(const RecentAt &at, Recent &out);   // one of them read from the index
 void notePath(const char *cat, const char *title, char *out, int cap);   // /saves/nb/笔记/<cat>/<title>.md
 
-// the words, appended to the log of the day they were said (at), as a block of their own
-bool logWords(inbox::Entry &e, const char *words, uint32_t at, char *scratch, char *why, int cap);
+// the words (the file at words), appended to the log of the day they were said (at), as a block of
+// their own, in one card operation
+bool logWords(inbox::Entry &e, const char *words, uint32_t at, char *why, int cap);
 // the items into notes: new ones made, others added to; on any failure everything this call wrote is
 // taken back. scratch: SCRATCH bytes. e.said gets what she says about it.
-bool apply(inbox::Entry &e, const Items &items, const Recent *rec, int nrec, char *scratch, char *why, int cap);
+bool apply(inbox::Entry &e, const Items &items, const Recents &rec, char *scratch, char *why, int cap);
 // what a failed or cut attempt of this entry wrote, taken back (its .notes); fine when there is none
 bool rollback(int seq);
 

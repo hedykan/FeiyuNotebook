@@ -423,7 +423,7 @@ void wifiInit() {
     Network.begin();   // the event loop and netif, as Arduino does before esp_wifi_init
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     cfg.static_tx_buf_num = 0;   // the transmit side as Arduino sets it (the trace found nothing there)
-    cfg.dynamic_tx_buf_num = 32;
+    cfg.dynamic_tx_buf_num = 16;   // a cap, not a reserve (D60): 32 only ever let about 5 KB more pile up
     cfg.tx_buf_type = 1;
     cfg.cache_tx_buf_num = 4;
     // the least the driver keeps for itself (D56, measured: the radio took 48.0 KB, now 44.5): 2
