@@ -121,9 +121,12 @@ const char *doing(bool setupToo) {
     if (setupToo && worker::phase() == worker::Phase::Net && guide::hint()[0]) return "";
     return s;
 }
+const char *recNote() { return rec::noteAt() && hal::ms() - rec::noteAt() < 8000 ? rec::note() : ""; }   // for a while
+// the same line for the page's nodes, without her hint when there is nothing
+const char *status() { return worker::activity()[0] ? worker::activity() : recNote()[0] ? recNote() : worker::said().text; }
 void sayLine(Gfx &g, bool setupToo = false) {
     const char *s = doing(setupToo);
-    if (!s[0] && rec::noteAt() && hal::ms() - rec::noteAt() < 8000) s = rec::note();
+    if (!s[0]) s = recNote();
     bool setup = false;
     if (!s[0] && setupToo) setup = (s = guide::hint())[0];
     if (!s[0]) s = worker::said().text;
@@ -225,7 +228,7 @@ public:
             rowsLoading = true;
             if (!tasks::storage(loadRows, "")) rowsLoading = false;
         }
-        n.add("inbox.said", Role::Status, worker::activity()[0] ? worker::activity() : worker::said().text);
+        n.add("inbox.said", Role::Status, status());
         os::Lock l(rowsLock);
         if (sel >= nRows) sel = nRows ? nRows - 1 : 0;
         for (int i = 0; i < nRows; ++i) {
@@ -1270,7 +1273,7 @@ public:
         char key[16], t[TURN_TEXT];
         transcript::View v;
         for (int i = 0; i < nTurns; ++i) text(a, turns[i], t, sizeof t), snprintf(key, sizeof key, "feiyu.%d", i), n.add(key, Role::Message, t);
-        n.add("feiyu.status", Role::Status, worker::activity()[0] ? worker::activity() : worker::said().text);
+        n.add("feiyu.status", Role::Status, status());
     }
     void draw(App &a, Gfx &g, const NodeList &) override {
         g.clear(T.bg);
@@ -1517,7 +1520,7 @@ public:
             if (!tasks::storage(loadTodos, "")) todosLoading = false;
         }
         const char *setup = guide::hint();   // as the say line: what she does, what is not set up, what she said
-        n.add("today.status", Role::Status, doing(true)[0] ? doing(true) : setup[0] ? setup : worker::said().text);
+        n.add("today.status", Role::Status, doing(true)[0] ? doing(true) : recNote()[0] ? recNote() : setup[0] ? setup : worker::said().text);
         os::Lock l(rowsLock);
         if (sel >= nTodos) sel = nTodos ? nTodos - 1 : 0;
         char key[16], label[160];

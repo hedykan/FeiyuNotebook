@@ -8,6 +8,7 @@
 namespace fy::nb::rec {
 
 constexpr uint32_t MIN_MS = 300;   // shorter is a tap, not speech: dropped, nothing else (D69)
+constexpr uint32_t SPEECH_MS = 500;   // less sound than this holds no word: dropped as well, and said (D72)
 
 void begin();                      // after App::begin: the task and its buffers
 bool start();                      // front task: record while the talk key is held; false when busy

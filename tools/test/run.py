@@ -1085,13 +1085,27 @@ def s_portrait():
     check(len(st) == 6 and st[5] == ("0", "0"), "G-16", "Fn+R again: gravity again, and flat is landscape", str(st))
 
 
+def s_too_short():
+    # let go before a word could be said (D72): nothing kept or sent, and it says how; at half a second it is a recording
+    for lang, said in (("zh", "太短了：按住再说"), ("en", "Too short: hold, then talk")):
+        c = Card("too_short_" + lang)
+        c.put("/config/settings.cfg", f"language = {lang}\n")
+        out = c.run(DATE + "wait 500\nnbkey g0 down\nwait 430\nnbkey g0 up\nawait nb\nread /sys/page\n")
+        check("NB rec short" in out and said in out and not c.entries(), "D72", f"{lang}: under half a second: nothing kept, and it says how", out[-400:])
+    c = Card("too_short_not")
+    out = c.run(DATE + "wait 500\nnbkey g0 down\nwait 900\nnbkey g0 up\nawait nb\n")
+    check("NB rec done" in out and "NB rec short" not in out and len(c.entries()) == 1, "D72", "longer: a recording as ever", out[-400:])
+    out = c.run(DATE + "wait 500\nnbkey g0 down\nwait 100\nnbkey g0 up\nawait nb\nread /sys/page\n")
+    check("NB rec short" not in out and "太短了" not in out and len(c.entries()) == 1, "D72", "a tap: nothing said, as ever", out[-400:])
+
+
 def main():
     if not os.path.exists(BIN):
         sys.exit("build the harness first: make desktop")
     if "--accept" in sys.argv:
         accept()
     else:
-        for s in (s_split, s_same_thing, s_checks, s_bare_todo, s_fail_three, s_rollback, s_offline_order, s_pieces, s_keys_record,
+        for s in (s_split, s_same_thing, s_checks, s_bare_todo, s_fail_three, s_rollback, s_offline_order, s_pieces, s_keys_record, s_too_short,
                   s_guide, s_organise_net, s_mem_long, s_mem_reply, s_mem_recents, s_mem_read, s_mem_say, s_rec_busy_card, s_turn_edit_long, s_turn_edit_edges, s_turn_result_long, s_turn_mend, s_her_note, s_her_open, s_her_web, s_her_tick, s_her_todos, s_her_undecided, s_her_offline, s_ask_offline, s_her_pose):
             print("==", s.__name__)
             s()

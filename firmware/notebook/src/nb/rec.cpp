@@ -181,6 +181,10 @@ void run(void *) {
         if (heldMs() < MIN_MS) {   // a tap: not speech, nothing to say about it (D69)
             inbox::remove(e.seq);
             say("NB rec dropped seq=%d pieces=%d ms=%u", e.seq, e.segs, e.ms);
+        } else if (ok && (e.ms < SPEECH_MS || heldMs() < SPEECH_MS)) {   // let go before a word could be said (D72)
+            inbox::remove(e.seq);
+            setNote(tr("太短了：按住再说", "Too short: hold, then talk"));
+            say("NB rec short seq=%d pieces=%d ms=%u", e.seq, e.segs, e.ms);
         } else {
             e.state = inbox::ASR;
             if (!inbox::save(e)) setNote(tr("录音失败：写不进收件箱", "Recording failed: inbox not written"));
