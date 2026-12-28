@@ -42,8 +42,13 @@ test: desktop
 accept: desktop
 	python3 tools/test/run.py --accept
 
-firmware:
-	arduino-cli compile -b '$(FQBN)' $(FW_FLAGS) --build-path build/fw $(SKETCH)
+# the board package's SD library with its writes corrected (D72)
+SD_LIB := build/lib/SD
+sdlib:
+	python3 tools/sd_lib.py "$$(arduino-cli board details -b '$(FQBN)' --show-properties=expanded | sed -n 's/^runtime\.platform\.path=//p')" $(SD_LIB)
+
+firmware: sdlib
+	arduino-cli compile -b '$(FQBN)' $(FW_FLAGS) --library $(SD_LIB) --build-path build/fw $(SKETCH)
 
 flash: firmware
 	arduino-cli upload -b '$(FQBN)' -p $(PORT) --input-dir build/fw $(SKETCH)
@@ -51,9 +56,9 @@ flash: firmware
 # A release (docs/RELEASE.md): built without the machine's paths in it, cut into one image for 0x0 and checked
 # (gitleaks, $$PUBLISH_DENYLIST, $$HOME).  make release VERSION=v0.1.0
 PREFIX_MAP := -fmacro-prefix-map=$(HOME)/=~/ -fmacro-prefix-map=$(CURDIR)/=./ -ffile-prefix-map=$(HOME)/=~/ -ffile-prefix-map=$(CURDIR)/=./
-release:
+release: sdlib
 	@test -n '$(VERSION)' || { echo 'make release VERSION=vX.Y.Z'; exit 1; }
-	arduino-cli compile -b '$(FQBN)' $(FW_FLAGS) --build-path build/release/build \
+	arduino-cli compile -b '$(FQBN)' $(FW_FLAGS) --library $(SD_LIB) --build-path build/release/build \
 		--build-property 'compiler.c.extra_flags=$(PREFIX_MAP)' \
 		--build-property 'compiler.cpp.extra_flags=$(PREFIX_MAP)' $(SKETCH)
 	tools/release_images.sh build/release/build 'build/release/$(VERSION)' '$(VERSION)'
@@ -70,4 +75,4 @@ shot:
 corpus:
 	python3 tools/corpus/corpus.py all --port $(PORT)
 
-.PHONY: desktop test accept firmware flash shot corpus
+.PHONY: desktop test accept sdlib firmware flash shot corpus
