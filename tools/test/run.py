@@ -1085,6 +1085,25 @@ def s_portrait():
     check(len(st) == 6 and st[5] == ("0", "0"), "G-16", "Fn+R again: gravity again, and flat is landscape", str(st))
 
 
+def s_hour():
+    # the hour in the middle of the top bar (D72): once it is known, on every page with room for it, over nothing else
+    def bar(path):   # the bar's pixels, a column at a time
+        d = open(path, "rb").read()
+        w = int(d.split(None, 3)[1])
+        px = d[d.index(b"255") + 4:]
+        return [b"".join(px[(y * w + x) * 3:(y * w + x) * 3 + 3] for y in range(12)) for x in range(w)]
+    c = Card("hour")
+    snap = lambda n: f"snap {os.path.join(c.dir, n + '.ppm')}\n"
+    pages = ("inbox", "settings", "feiyu")
+    walk = lambda k: "".join(f"go {p}\nwait 2600\n" + snap(p + k) for p in pages)
+    c.run("wait 2500\n" + walk("0") + DATE + walk("1") + "nb date 2026-12-08 18:33:05\n" + walk("2"))
+    for p in pages:
+        b = [bar(os.path.join(c.dir, p + k + ".ppm")) for k in "012"]
+        new = [x for x in range(len(b[0])) if b[0][x] != b[1][x]]
+        blank = all(len(set(b[0][x][i:i + 3] for i in range(0, 36, 3))) <= 2 for x in new)
+        check(new and new[-1] - new[0] < 26 and blank and b[1] != b[2], "D72", f"{p}: the hour, in an empty place, and it moves on", f"{new[:1]}..{new[-1:]}")
+
+
 def main():
     if not os.path.exists(BIN):
         sys.exit("build the harness first: make desktop")
@@ -1092,7 +1111,7 @@ def main():
         accept()
     else:
         for s in (s_split, s_same_thing, s_checks, s_bare_todo, s_fail_three, s_rollback, s_offline_order, s_pieces, s_keys_record,
-                  s_guide, s_organise_net, s_mem_long, s_mem_reply, s_mem_recents, s_mem_read, s_mem_say, s_rec_busy_card, s_turn_edit_long, s_turn_edit_edges, s_turn_result_long, s_turn_mend, s_her_note, s_her_open, s_her_web, s_her_tick, s_her_todos, s_her_undecided, s_her_offline, s_ask_offline, s_her_pose):
+                  s_guide, s_organise_net, s_mem_long, s_mem_reply, s_mem_recents, s_mem_read, s_mem_say, s_rec_busy_card, s_turn_edit_long, s_turn_edit_edges, s_turn_result_long, s_turn_mend, s_her_note, s_her_open, s_her_web, s_her_tick, s_her_todos, s_her_undecided, s_her_offline, s_ask_offline, s_her_pose, s_hour):
             print("==", s.__name__)
             s()
     bad = [r for r in results if not r[0]]

@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "../app/app.h"
+#include "../clock/clock.h"
 #include "../hal/hal.h"
 #include "../net/wifi.h"
 #include "art.h"
@@ -80,16 +81,23 @@ void header(Gfx &g, uint8_t ic, const char *title, const char *crumb, const hal:
         x += 11;
     }
     x += g.text(FONT8, title, x, 3, T.text);
-    int tabEnd = x + 3;
+    int tabEnd = x + 3, end = x;
     if (crumb && *crumb) {
         x += 3;
         g.text(FONT8, "/", x, 3, T.line2);
         x += 6;
-        g.text(FONT8, crumb, x, 3, bg ? T.dim : T.text, AL_L, 110);
+        end = x + g.text(FONT8, crumb, x, 3, bg ? T.dim : T.text, AL_L, 110);
     }
     if (bg) g.hline(0, HDR_H - 1, W, T.line);
     g.hline(2, HDR_H - 1, tabEnd - 2, T.acc);
-    statusCluster(g, W - 3, 3, st);
+    const int left = statusCluster(g, W - 3, 3, st);
+    if (const uint32_t t = clock::now()) {   // the hour (D72): in the middle, or as near as the words leave room
+        const clock::Local l = clock::local(t);
+        char hm[8];
+        snprintf(hm, sizeof hm, "%02d:%02d", l.h, l.mi);
+        const int w = Gfx::textW(FONT8, hm), lo = end + 5, hi = left - 5 - w, mid = (W - w) / 2;
+        if (lo <= hi) g.text(FONT8, hm, mid < lo ? lo : mid > hi ? hi : mid, 3, T.text);
+    }
 }
 
 int keycap(Gfx &g, const char *k, int x, int y, bool hot) {
