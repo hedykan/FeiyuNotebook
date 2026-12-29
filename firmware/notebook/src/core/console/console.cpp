@@ -80,14 +80,16 @@ bool consoleRun(App &, const char *line) { return cmd::run(line, fs::Id{}, out) 
 
 void consolePoll(App &app) {
     Line l;
-    while (pendingOut.tryPop(l)) hal::writeLine(l.s);
+    // a task that goes on writing (a long read) does not keep the front task here: its watchdog waits 5 s (D72)
+    for (uint32_t t0 = hal::ms(); hal::ms() - t0 < 200 && pendingOut.tryPop(l);) hal::writeLine(l.s);
     if (uint32_t d = outDropped.exchange(0)) {
         char m[80];
         snprintf(m, sizeof m, "(%u console line(s) dropped: the serial port did not take them within 2 s)", (unsigned)d);
         hal::writeLine(m);
     }
     static char line[hal::CONSOLE_IN];   // front task only (its stack has little to spare)
-    while (hal::readLine(line, sizeof line))
+    // and so with the commands: many sent by a computer that then went, each answer waited for a little
+    for (uint32_t t0 = hal::ms(); hal::ms() - t0 < 200 && hal::readLine(line, sizeof line);)
         if (line[0]) consoleRun(app, line);
 }
 

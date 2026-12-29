@@ -10,6 +10,8 @@
 #include <esp_wifi.h>
 #include <driver/i2s_std.h>
 
+#include <atomic>
+
 #include "../gfx/gfx.h"
 #include "../version.h"
 #include "hal.h"
@@ -24,6 +26,11 @@ static_assert(lgfx::swap565(0x12, 0x34, 0x56) == rgb(0x123456), "frame byte orde
 static_assert(lgfx::swap565(0xff, 0x6b, 0x7d) == rgb(0xff6b7d), "frame byte order differs from LGFX_Sprite");
 
 static os::Mutex consoleM;   // lines from different tasks never interleave
+// A computer that is plugged in but does not read (no program has the port open, or it closed it half way): the
+// driver waits up to 2 s for each write, two a line, and the front task's watchdog restarted the device after a
+// recording (D72). It is waited for once, HOST_WAIT; after that lines are dropped until it takes something or writes.
+static constexpr uint32_t HOST_WAIT = 300;   // ms
+static std::atomic<bool> hostDeaf{false};
 static bool radioOn_ = false;
 static void micSetup();   // below, with the microphone
 
@@ -205,6 +212,7 @@ bool readLine(char *buf, int cap) {
     static int n = 0;
     static bool over = false;
     while (Serial.available()) {
+        hostDeaf = false;   // it writes: it will read the answer
         char c = (char)Serial.read();
         if (c == '\r') continue;
         if (c == '\n') {
@@ -239,15 +247,37 @@ void writeLine(const char *s) {
     // line to go out instead slowed the front task to 6 fps during a long read, 11-22.)
     static int cap = 0;       // the transmit buffer's size (free when empty)
     static uint32_t run = 0;  // bytes of the transfer under way
+    static int stuckAt = 0;   // the room there was when the host stopped taking
+    static uint32_t lost = 0;
+    const bool host = Serial.isConnected();   // asked every time: it is also what finds the host again
     int room = Serial.availableForWrite();
     if (!cap && room > 0) cap = room;
     if (room >= cap) run = 0;   // all sent: a new transfer
-    size_t n = strlen(s);
-    Serial.write(reinterpret_cast<const uint8_t *>(s), n);
-    run += (uint32_t)n;
-    const char *end = (run + 2) % 64 ? "\r\n" : "\n";
-    Serial.print(end);
-    run += (uint32_t)strlen(end);
+    if (!host || room > stuckAt) hostDeaf = false;
+    if (hostDeaf) {
+        ++lost;
+        return;
+    }
+    auto send = [&](const char *p, size_t n) {
+        run += (uint32_t)n;
+        if (!host) return (void)Serial.write(reinterpret_cast<const uint8_t *>(p), n);   // nothing plugged in: it never waits
+        for (uint32_t t0 = millis(); n && !hostDeaf;) {   // only what there is room for: the driver does not wait
+            size_t k = (size_t)Serial.availableForWrite();
+            if (k > n) k = n;
+            if (k) k = Serial.write(reinterpret_cast<const uint8_t *>(p), k);
+            if (k) p += k, n -= k, t0 = millis();
+            else if (millis() - t0 >= HOST_WAIT) hostDeaf = true, stuckAt = Serial.availableForWrite(), ++lost;
+            else delay(1);
+        }
+    };
+    if (lost && host) {   // it reads again: the line it was left in ends here
+        char l[80];
+        snprintf(l, sizeof l, "\r\n(%u console line(s) not sent: nobody read them)\r\n", (unsigned)lost);
+        lost = 0;
+        send(l, strlen(l));
+    }
+    send(s, strlen(s));
+    send((run + 2) % 64 ? "\r\n" : "\n", (run + 2) % 64 ? 2 : 1);
 }
 
 int freeHeap() { return (int)ESP.getFreeHeap(); }
